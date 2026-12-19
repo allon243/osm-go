@@ -1,0 +1,30 @@
+# Сборки, библиотеки и тяжёлые голосовые модели
+*.exe
+*.dll
+*.so
+*.dylib
+*.zip
+*.7z
+*.rar
+bin/
+
+# Ключи, локальные конфиги и медиа (страховка, если переедут в папку проекта)
+core_config.json
+memory_facts.json
+pins.json
+sensor_clips.json
+voice_config.json
+storage_paths.json
+recordings/
+sensor_shots/
+voice_msgs/
+board_shots/
+chat_shots/
+.env
+
+# Временные файлы
+*.log
+*.tmp
+*.temp
+*.bak
+Thumbs.db
