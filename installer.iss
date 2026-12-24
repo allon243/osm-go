@@ -1,5 +1,5 @@
 #define MyAppName "OSM Core"
-#define MyAppVersion "0.13-beta"
+#define MyAppVersion "0.13.1-beta"
 #define MyAppPublisher "allon243"
 #define MyAppExeName "osm.exe"
 
