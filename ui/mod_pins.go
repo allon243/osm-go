@@ -28,7 +28,7 @@ type PinsModule struct {
 	Chat        *InvasiveChat
 	Items       []PinItem
 	AutoToBoard bool
-	Version int
+	Version     int
 
 	Input   *TextInput
 	focused bool
@@ -44,11 +44,12 @@ type PinsModule struct {
 	OnOpenBoard      func()
 	OnSendToBoard    func(text string)
 	BoardCount       func() int
+	IsBoardOpen      func() bool
 	OnAutoAddToBoard func(text string)
 	OnPinRemoved     func(text string)
-	OnSendToMemory func(text string) bool
-	HasInMemory    func(text string) bool
-	HasOnBoard     func(text string) bool
+	OnSendToMemory   func(text string) bool
+	HasInMemory      func(text string) bool
+	HasOnBoard       func(text string) bool
 }
 
 func NewPinsModule(font rl.Font, sharedChat *InvasiveChat) *PinsModule {
@@ -103,6 +104,7 @@ func (m *PinsModule) setStatus(msg string, sec float64) {
 func (m *PinsModule) Unfocus() {
 	m.focused = false
 	m.Scroll.Dragging = false
+	m.rowMenu.Close()
 }
 
 func (m *PinsModule) IsInteracting() bool {
@@ -195,7 +197,6 @@ func (m *PinsModule) RemovePinByText(text string) bool {
 func (m *PinsModule) RemovePinByTextNoSync(text string) bool {
 	return m.removePinByText(text, false)
 }
-
 
 // TogglePin закрепляет текст или снимает его, если он уже есть в Пинах.
 func (m *PinsModule) TogglePin(source, text string) (pinned bool) {
@@ -304,6 +305,43 @@ func (m *PinsModule) Update(cx, cy float32) (consumed bool) {
 
 	if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
 		switch {
+		case rl.CheckCollisionPointRec(mouse, m.boardBtnRect(cx, cy)):
+			m.focused = false
+			m.rowMenu.Close()
+			if m.OnOpenBoard != nil {
+				m.OnOpenBoard()
+			}
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.autoBoardBtnRect(cx, cy)):
+			m.focused = false
+			m.rowMenu.Close()
+			m.AutoToBoard = !m.AutoToBoard
+			m.save()
+			if m.AutoToBoard {
+				m.setStatus("Автодобавление на доску: ВКЛ", 1.8)
+			} else {
+				m.setStatus("Автодобавление на доску: ВЫКЛ", 1.8)
+			}
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.pinChatBtnRect(cx, cy)):
+			m.focused = false
+			m.rowMenu.Close()
+			m.pinLastFromChat()
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.addBtnRect(cx, cy)):
+			m.rowMenu.Close()
+			if txt := strings.TrimSpace(m.Input.String()); txt != "" {
+				if m.addPin("Заметка", txt) {
+					m.Input.Clear()
+					m.setStatus("Заметка добавлена", 1.8)
+				}
+			}
+			m.focused = true
+			return true
+
 		case rl.CheckCollisionPointRec(mouse, vp):
 			m.focused = false
 			y := vp.Y - m.Scroll.Offset
@@ -425,7 +463,8 @@ func (m *PinsModule) Draw(cx, cy float32, alphaMul float32) {
 	autoR := m.autoBoardBtnRect(cx, cy)
 	pinChatR := m.pinChatBtnRect(cx, cy)
 
-	drawHubBtn(m.Font, boardR, "ДОСКА", 9.2, true, false, mouse, alphaMul)
+	boardOpen := m.IsBoardOpen != nil && m.IsBoardOpen()
+	drawHubBtn(m.Font, boardR, "ДОСКА", 9.2, boardOpen, false, mouse, alphaMul)
 	drawHubBtn(m.Font, autoR, "АВТО-Д", 9.0, m.AutoToBoard, false, mouse, alphaMul)
 
 	// Кнопка стрелочки влево вместо «+ ИЗ ЧАТА»
@@ -570,7 +609,7 @@ func (m *PinsModule) Draw(cx, cy float32, alphaMul float32) {
 	m.Input.Draw(inBox, m.Font, 11.5, "Новая заметка или #тег...", m.focused, alphaMul)
 	drawHubBtn(m.Font, m.addBtnRect(cx, cy), "+", 13, false, false, mouse, alphaMul)
 
-	status := "М - в память • Д - доска • К - копия • > - чат"
+	status := "Три точки — меню • < — из чата"
 	cSt := ColMuted
 	if rl.GetTime() < m.statusUntil && m.statusText != "" {
 		status = m.statusText

@@ -363,12 +363,13 @@ func pcbPairBusPenalty(s1, s2 pcbSeg, busGap float32) float32 {
 	return 0
 }
 
-func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, obstacles []pcbRect, busSegs []pcbSeg, busGap float32) float32 {
+func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, obstacles []pcbRect, busSegs []pcbSeg, busGap float32) (float32, bool) {
 	if len(pts) < 2 {
-		return float32(math.MaxFloat32)
+		return float32(math.MaxFloat32), false
 	}
 
 	score := float32(0)
+	clean := true
 	n := len(pts)
 
 	// 1. Запрещаем разворот первого/последнего отрезка назад в свою карточку
@@ -377,6 +378,7 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 		dotA := ((pts[1].X-pts[0].X)/fLen)*pA.nx + ((pts[1].Y-pts[0].Y)/fLen)*pA.ny
 		if dotA < 0.25 {
 			score += 15000.0
+			clean = false
 		}
 	}
 	lLen := float32(math.Hypot(float64(pts[n-1].X-pts[n-2].X), float64(pts[n-1].Y-pts[n-2].Y)))
@@ -384,6 +386,7 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 		dotB := ((pts[n-1].X-pts[n-2].X)/lLen)*(-pB.nx) + ((pts[n-1].Y-pts[n-2].Y)/lLen)*(-pB.ny)
 		if dotB < 0.25 {
 			score += 15000.0
+			clean = false
 		}
 	}
 	if n >= 4 {
@@ -392,6 +395,7 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 			dotOut := ((pts[2].X-pts[1].X)/outLen)*pA.nx + ((pts[2].Y-pts[1].Y)/outLen)*pA.ny
 			if dotOut < -0.5 {
 				score += 15000.0
+				clean = false
 			}
 		}
 		inLen := float32(math.Hypot(float64(pts[n-2].X-pts[n-3].X), float64(pts[n-2].Y-pts[n-3].Y)))
@@ -399,6 +403,7 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 			dotIn := ((pts[n-2].X-pts[n-3].X)/inLen)*(-pB.nx) + ((pts[n-2].Y-pts[n-3].Y)/inLen)*(-pB.ny)
 			if dotIn < -0.5 {
 				score += 15000.0
+				clean = false
 			}
 		}
 	}
@@ -408,23 +413,30 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 		a, b := pts[i], pts[i+1]
 		seg := pcbSeg{a: a, b: b}
 		if pcbSegDirKind(seg) == 4 {
-			score += 50000.0 // Полностью отсекаем любые произвольные углы
+			score += 50000.0
+			clean = false
 		}
 		score += float32(math.Hypot(float64(b.X-a.X), float64(b.Y-a.Y)))
 
 		for _, obs := range obstacles {
 			if pcbSegHitsRect(a, b, obs) {
 				score += 25000.0
+				clean = false
 			}
 		}
 		if i >= 1 && pcbSegHitsRect(a, b, selfA) {
 			score += 15000.0
+			clean = false
 		}
 		if i <= n-3 && pcbSegHitsRect(a, b, selfB) {
 			score += 15000.0
+			clean = false
 		}
 		for _, bs := range busSegs {
-			score += pcbPairBusPenalty(seg, bs, busGap)
+			if pen := pcbPairBusPenalty(seg, bs, busGap); pen > 0 {
+				score += pen
+				clean = false
+			}
 		}
 	}
 
@@ -445,11 +457,12 @@ func pcbScoreCandidate(pts []rl.Vector2, pA, pB pcbPin, selfA, selfB pcbRect, ob
 		}
 	}
 
-	return score
+	return score, clean
 }
 
 // routePCBTrace подбирает самую чистую дорожку строго под 0°/45°/90° между pA и pB.
-func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSegs []pcbSeg, scale float32) ([]rl.Vector2, float32) {
+// routePCBTrace подбирает самую чистую дорожку строго под 0°/45°/90° между pA и pB.
+func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSegs []pcbSeg, scale float32) ([]rl.Vector2, float32, bool) {
 	clearance := pcbSnap(clampValFloat(pcbCardClearance*scale, 8, 22))
 	chamfer := pcbSnap(clampValFloat(pcbChamferMax*scale, 6, 22))
 	busGap := clampValFloat(pcbBusGap*scale, 6, 16)
@@ -497,12 +510,14 @@ func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSeg
 
 	var bestPts []rl.Vector2
 	bestScore := float32(math.MaxFloat32)
+	bestClean := false
 	tryCandidate := func(pts []rl.Vector2) {
 		simp := pcbSimplifyPath(pts)
-		sc := pcbScoreCandidate(simp, pA, pB, selfA, selfB, obstacles, busSegs, busGap)
+		sc, clean := pcbScoreCandidate(simp, pA, pB, selfA, selfB, obstacles, busSegs, busGap)
 		if sc < bestScore {
 			bestScore = sc
 			bestPts = simp
+			bestClean = clean
 		}
 	}
 
@@ -562,7 +577,12 @@ func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSeg
 	tryCandidate(pcbChamferOrtho([]rl.Vector2{p0, sA, {X: sB.X, Y: sA.Y}, sB, p1}, chamfer))
 	tryCandidate(pcbChamferOrtho([]rl.Vector2{p0, sA, {X: sA.X, Y: sB.Y}, sB, p1}, chamfer))
 
-	// 4. Обходные рельсы вокруг препятствий, собственных сторон и центров коридоров
+	// Если уже найден чистый маршрут без пересечений и препятствий — обходные рельсы не перебираем
+	if bestClean && len(bestPts) >= 2 {
+		return bestPts, bestScore, true
+	}
+
+	// 4. Обходные рельсы вокруг препятствий
 	midY := pcbSnap((sA.Y + sB.Y) * 0.5)
 	midX := pcbSnap((sA.X + sB.X) * 0.5)
 	railsY := []float32{pcbSnap(gMinY - 12*scale), pcbSnap(gMaxY + 12*scale), midY}
@@ -578,7 +598,7 @@ func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSeg
 	railsY = append(railsY, pcbSnap(ca.Y-ca.H*0.5-clearance), pcbSnap(ca.Y+ca.H*0.5+clearance))
 	railsX = append(railsX, pcbSnap(ca.X-ca.W*0.5-clearance), pcbSnap(ca.X+ca.W*0.5+clearance))
 
-	railOffs := [...]float32{0, -12, 12, -24, 24}
+	railOffs := [...]float32{0, -14, 14}
 	for _, ry := range railsY {
 		for _, off := range railOffs {
 			y := pcbSnap(ry + off*scale)
@@ -603,21 +623,13 @@ func routePCBTrace(ca, cb BoardCard, pA, pB pcbPin, allCards []BoardCard, busSeg
 	}
 
 	if len(bestPts) < 2 {
-		return pcbChamferOrtho([]rl.Vector2{p0, sA, {X: sB.X, Y: sA.Y}, sB, p1}, chamfer), bestScore
+		return pcbChamferOrtho([]rl.Vector2{p0, sA, {X: sB.X, Y: sA.Y}, sB, p1}, chamfer), bestScore, false
 	}
-	return bestPts, bestScore
+	return bestPts, bestScore, bestClean
 }
 
-type pcbPinPair struct {
-	fromID string
-	toID   string
-	idxA   int
-	idxB   int
-}
-
-// assignPCBPinPairs закрепляет пары пинов и порядок прокладки в мировых координатах,
-// чтобы при перемещении по доске и работе линзы дорожки не прыгали между контактами.
-func assignPCBPinPairs(cards []BoardCard, manualLinks, autoLinks []BoardLink) ([]pcbPinPair, map[string][pcbPinCount]bool) {
+// buildWorldPCBRoutes один раз подбирает пины и прокладывает дорожки в мировых координатах.
+func buildWorldPCBRoutes(cards []BoardCard, manualLinks, autoLinks []BoardLink) (map[string][]rl.Vector2, map[string][pcbPinCount]bool) {
 	cardMap := make(map[string]BoardCard, len(cards))
 	for _, c := range cards {
 		cardMap[c.ID] = c
@@ -627,7 +639,7 @@ func assignPCBPinPairs(cards []BoardCard, manualLinks, autoLinks []BoardLink) ([
 	usedMask := make(map[string][pcbPinCount]bool, len(cards))
 	busSegs := make([]pcbSeg, 0, (len(manualLinks)+len(autoLinks))*6)
 	seenKeys := make(map[string]bool, len(manualLinks)+len(autoLinks))
-	plan := make([]pcbPinPair, 0, len(manualLinks)+len(autoLinks))
+	paths := make(map[string][]rl.Vector2, len(manualLinks)+len(autoLinks))
 
 	sortLinks := func(src []BoardLink) []BoardLink {
 		cp := make([]BoardLink, len(src))
@@ -668,17 +680,22 @@ func assignPCBPinPairs(cards []BoardCard, manualLinks, autoLinks []BoardLink) ([
 
 			cands := pickPCBPinCandidates(ca, cb, usedPins, pcbDefaultStub, pcbMaxPinPairs)
 			bestTotal := float32(math.MaxFloat32)
+			bestClean := false
 			var bestPts []rl.Vector2
 			var bestCand pcbPinCandidate
 
-			for _, cand := range cands {
-				pts, routeScore := routePCBTrace(ca, cb, cand.pA, cand.pB, cards, busSegs, 1.0)
+			for ci, cand := range cands {
+				if ci >= 4 && bestClean {
+					break
+				}
+				pts, routeScore, clean := routePCBTrace(ca, cb, cand.pA, cand.pB, cards, busSegs, 1.0)
 				pinCost := float32(usedPins[ca.ID][cand.idxA]+usedPins[cb.ID][cand.idxB]) * 350.0
 				total := routeScore + pinCost
 				if total < bestTotal {
 					bestTotal = total
 					bestPts = pts
 					bestCand = cand
+					bestClean = clean
 				}
 			}
 
@@ -687,12 +704,7 @@ func assignPCBPinPairs(cards []BoardCard, manualLinks, autoLinks []BoardLink) ([
 			}
 
 			seenKeys[key] = true
-			plan = append(plan, pcbPinPair{
-				fromID: l.FromID,
-				toID:   l.ToID,
-				idxA:   bestCand.idxA,
-				idxB:   bestCand.idxB,
-			})
+			paths[key] = bestPts
 
 			ua := usedPins[ca.ID]
 			ua[bestCand.idxA]++
@@ -716,34 +728,5 @@ func assignPCBPinPairs(cards []BoardCard, manualLinks, autoLinks []BoardLink) ([
 
 	assignList(manualLinks)
 	assignList(autoLinks)
-	return plan, usedMask
-}
-
-// routePCBPathsForPlan прокладывает дорожки на экране строго между закреплёнными парами пинов.
-func routePCBPathsForPlan(cards []BoardCard, plan []pcbPinPair, scale float32) map[string][]rl.Vector2 {
-	cardMap := make(map[string]BoardCard, len(cards))
-	for _, c := range cards {
-		cardMap[c.ID] = c
-	}
-
-	stubLen := pcbSnap(clampValFloat(pcbDefaultStub*scale, 10, 24))
-	busSegs := make([]pcbSeg, 0, len(plan)*6)
-	result := make(map[string][]rl.Vector2, len(plan))
-
-	for _, pair := range plan {
-		ca, okA := cardMap[pair.fromID]
-		cb, okB := cardMap[pair.toID]
-		if !okA || !okB {
-			continue
-		}
-		key := linkPairKey(pair.fromID, pair.toID)
-		pinsA := pcbCardPins(ca, stubLen)
-		pinsB := pcbCardPins(cb, stubLen)
-		pts, _ := routePCBTrace(ca, cb, pinsA[pair.idxA], pinsB[pair.idxB], cards, busSegs, scale)
-		result[key] = pts
-		for i := 0; i < len(pts)-1; i++ {
-			busSegs = append(busSegs, pcbSeg{a: pts[i], b: pts[i+1]})
-		}
-	}
-	return result
+	return paths, usedMask
 }

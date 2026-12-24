@@ -36,7 +36,6 @@ const (
 	boardEdgeBottom = 1 << 3
 )
 
-
 var boardAccents = []color.RGBA{
 	{14, 165, 233, 255},  // Циан ОСМ
 	{203, 213, 225, 255}, // Серебро крыла
@@ -246,6 +245,25 @@ func (r *verletRope) Step(dt, ax, ay, bx, by float32) {
 
 // --- Детективная доска ---
 
+type boardTexLoadResult struct {
+	path string
+	img  *image.RGBA
+	ok   bool
+}
+
+type boardThumbResult struct {
+	cardID   string
+	filePath string
+	thumb    string
+	w, h     int
+	ok       bool
+}
+
+type boardTextLoadResult struct {
+	path    string
+	preview boardTextPreview
+}
+
 type DetectiveBoard struct {
 	Font rl.Font
 
@@ -263,19 +281,18 @@ type DetectiveBoard struct {
 	CamY float32
 	Zoom float32
 
-	Cards            []BoardCard
-	Version int
-	ManualLinks      []BoardLink
-	autoLinks        []BoardLink
-	ropes            map[string]*verletRope
+	Cards       []BoardCard
+	Version     int
+	ManualLinks []BoardLink
+	autoLinks   []BoardLink
+	ropes       map[string]*verletRope
 
-	pcbPaths         map[string][]rl.Vector2
-	pcbUsedPins      map[string][pcbPinCount]bool
-	pcbCacheSig      string
-	pcbPinPlan       []pcbPinPair
-	pcbWorldSig      string
-	hoveredCardID    string
-	hoveredAutoKey   string
+	pcbPaths       map[string][]rl.Vector2
+	pcbUsedPins    map[string][pcbPinCount]bool
+	pcbWorldHash   uint64
+	pcbReady       bool
+	hoveredCardID  string
+	hoveredAutoKey string
 
 	cardVel          map[string]rl.Vector2
 	clusterTargets   map[string]rl.Vector2
@@ -290,8 +307,14 @@ type DetectiveBoard struct {
 	textPreviewCache map[string]boardTextPreview
 	videoThumbTried  map[string]bool
 	Player           *VoicePlayer
-	fileDialogOpen bool
-	pendingFilesCh chan []string
+	fileDialogOpen   bool
+	pendingFilesCh   chan []string
+
+	loadingTex      map[string]bool
+	pendingTexCh    chan boardTexLoadResult
+	pendingThumbCh  chan boardThumbResult
+	loadingTextPrev map[string]bool
+	pendingTextCh   chan boardTextLoadResult
 
 	scrubAudioPath string
 	scrubTrackX0   float32
@@ -359,6 +382,11 @@ func NewDetectiveBoard(font rl.Font) *DetectiveBoard {
 		textPreviewCache: make(map[string]boardTextPreview),
 		videoThumbTried:  make(map[string]bool),
 		pendingFilesCh:   make(chan []string, 2),
+		loadingTex:       make(map[string]bool),
+		pendingTexCh:     make(chan boardTexLoadResult, 32),
+		pendingThumbCh:   make(chan boardThumbResult, 16),
+		loadingTextPrev:  make(map[string]bool),
+		pendingTextCh:    make(chan boardTextLoadResult, 16),
 	}
 	b.load()
 	if len(b.Cards) == 0 {
@@ -493,7 +521,6 @@ func (b *DetectiveBoard) IsInteracting() bool {
 	return false
 }
 
-
 func (b *DetectiveBoard) AddNoteCard(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -608,7 +635,6 @@ func (b *DetectiveBoard) RemoveFileCard(path string) bool {
 	}
 	return removed
 }
-
 
 // AddOrFocusNoteCard добавляет стикер, если такого текста ещё нет на доске.
 // Если стикер уже есть и focusIfExists == true — поднимает его наверх и центрирует камеру.
@@ -734,22 +760,13 @@ func (b *DetectiveBoard) AddFileCard(filePath string) {
 		cardH = 156
 
 	case boardFileKindVideo:
-		if thumb, w, h, err := ExtractVideoThumbnail(filePath); err == nil && thumb != "" && w > 0 && h > 0 {
-			aspect := float32(w) / float32(h)
-			bodyW := float32(230)
-			bodyH := bodyW / aspect
-			if bodyH > 190 {
-				bodyH = 190
-				bodyW = bodyH * aspect
-			}
-			cardW = clampValFloat(bodyW+16, 155, 320)
-			cardH = clampValFloat(bodyH+48, 128, 260)
-			imgPath = thumb
-			cardText = fmt.Sprintf("%s %s", filepath.Base(filePath), tag)
-		}
+		cardW = 246
+		cardH = 180
+		cardText = fmt.Sprintf("%s %s", filepath.Base(filePath), tag)
 	}
 
 	id := fmt.Sprintf("f%d", time.Now().UnixNano())
+
 	b.Cards = append(b.Cards, BoardCard{
 		ID:        id,
 		X:         cx,
@@ -762,6 +779,9 @@ func (b *DetectiveBoard) AddFileCard(filePath string) {
 		Accent:    idx % len(boardAccents),
 	})
 	b.rebuildAutoLinks()
+	if kind == boardFileKindVideo {
+		b.requestVideoThumb(id, filePath)
+	}
 	b.save()
 	b.setStatus("Файл добавлен на доску", 2.0)
 	if b.OnBoardChanged != nil {
@@ -814,7 +834,6 @@ func (b *DetectiveBoard) flushPendingFiles() {
 	}
 }
 
-
 func (b *DetectiveBoard) getCardTexture(path string) (rl.Texture2D, bool) {
 	if path == "" || b.failedTex[path] {
 		return rl.Texture2D{}, false
@@ -822,13 +841,146 @@ func (b *DetectiveBoard) getCardTexture(path string) (rl.Texture2D, bool) {
 	if tex, ok := b.textures[path]; ok {
 		return tex, true
 	}
-	tex, ok := loadTextureUnicode(path)
-	if !ok {
-		b.failedTex[path] = true
-		return rl.Texture2D{}, false
+	if !b.loadingTex[path] {
+		b.loadingTex[path] = true
+		go func(p string) {
+			img, ok := decodeImageForBoard(p, 1024)
+			b.pendingTexCh <- boardTexLoadResult{path: p, img: img, ok: ok}
+		}(path)
 	}
-	b.textures[path] = tex
-	return tex, true
+	return rl.Texture2D{}, false
+}
+
+func decodeImageForBoard(path string, maxSide int) (*image.RGBA, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+
+	src, _, err := image.Decode(f)
+	if err != nil {
+		return nil, false
+	}
+
+	bounds := src.Bounds()
+	sw, sh := bounds.Dx(), bounds.Dy()
+	if sw <= 0 || sh <= 0 {
+		return nil, false
+	}
+
+	dw, dh := sw, sh
+	if maxSide > 0 && (sw > maxSide || sh > maxSide) {
+		if sw >= sh {
+			dw = maxSide
+			dh = int(math.Round(float64(sh) * float64(maxSide) / float64(sw)))
+		} else {
+			dh = maxSide
+			dw = int(math.Round(float64(sw) * float64(maxSide) / float64(sh)))
+		}
+		if dw < 1 {
+			dw = 1
+		}
+		if dh < 1 {
+			dh = 1
+		}
+	}
+
+	if dw == sw && dh == sh {
+		if rgba, ok := src.(*image.RGBA); ok && bounds.Min.X == 0 && bounds.Min.Y == 0 {
+			return rgba, true
+		}
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := bounds.Min.Y + y*sh/dh
+		for x := 0; x < dw; x++ {
+			sx := bounds.Min.X + x*sw/dw
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst, true
+}
+
+func (b *DetectiveBoard) requestVideoThumb(cardID, filePath string) {
+	if filePath == "" || b.videoThumbTried[filePath] {
+		return
+	}
+	b.videoThumbTried[filePath] = true
+	go func(id, fp string) {
+		thumb, w, h, err := ExtractVideoThumbnail(fp)
+		b.pendingThumbCh <- boardThumbResult{
+			cardID:   id,
+			filePath: fp,
+			thumb:    thumb,
+			w:        w,
+			h:        h,
+			ok:       err == nil && thumb != "",
+		}
+	}(cardID, filePath)
+}
+
+func (b *DetectiveBoard) flushAsyncLoads() {
+	// Не больше 1 текстуры в GPU за кадр — так даже пачка скриншотов не даёт рывка
+	select {
+	case res := <-b.pendingTexCh:
+		delete(b.loadingTex, res.path)
+		if !res.ok || res.img == nil {
+			b.failedTex[res.path] = true
+		} else if _, exists := b.textures[res.path]; !exists {
+			rlImg := rl.NewImageFromImage(res.img)
+			tex := rl.LoadTextureFromImage(rlImg)
+			rl.UnloadImage(rlImg)
+			if tex.ID != 0 {
+				rl.SetTextureFilter(tex, rl.FilterBilinear)
+				b.textures[res.path] = tex
+			} else {
+				b.failedTex[res.path] = true
+			}
+		}
+	default:
+	}
+
+	for more := true; more; {
+		select {
+		case res := <-b.pendingThumbCh:
+			if !res.ok {
+				continue
+			}
+			c := b.findCard(res.cardID)
+			if c == nil {
+				c = b.FindFileCard(res.filePath)
+			}
+			if c != nil && c.ImagePath == "" {
+				c.ImagePath = res.thumb
+				if res.w > 0 && res.h > 0 {
+					aspect := float32(res.w) / float32(res.h)
+					bodyW := float32(230)
+					bodyH := bodyW / aspect
+					if bodyH > 190 {
+						bodyH = 190
+						bodyW = bodyH * aspect
+					}
+					c.W = clampValFloat(bodyW+16, 155, 320)
+					c.H = clampValFloat(bodyH+48, 128, 260)
+				}
+				b.save()
+			}
+		default:
+			more = false
+		}
+	}
+
+	for more := true; more; {
+		select {
+		case res := <-b.pendingTextCh:
+			delete(b.loadingTextPrev, res.path)
+			b.textPreviewCache[res.path] = res.preview
+		default:
+			more = false
+		}
+	}
 }
 
 func loadTextureUnicode(path string) (rl.Texture2D, bool) {
@@ -1024,7 +1176,6 @@ func (b *DetectiveBoard) editBarRect(vp rl.Rectangle) rl.Rectangle {
 	}
 	return rl.NewRectangle(vp.X+(vp.Width-w)*0.5, vp.Y+vp.Height-h-14, w, h)
 }
-
 
 // --- Радиальный выбор цвета ---
 
@@ -1777,25 +1928,66 @@ func (b *DetectiveBoard) rebuildAutoLinks() {
 		manualSet[linkPairKey(l.FromID, l.ToID)] = true
 	}
 
-	tagMap := make(map[string][]string)
-	for _, c := range b.Cards {
+	tagMap := make(map[string][]int)
+	for i, c := range b.Cards {
 		for _, tag := range extractTags(c.Text) {
-			tagMap[tag] = append(tagMap[tag], c.ID)
+			tagMap[tag] = append(tagMap[tag], i)
+		}
+	}
+
+	tagNames := make([]string, 0, len(tagMap))
+	for tag := range tagMap {
+		tagNames = append(tagNames, tag)
+	}
+	for i := 1; i < len(tagNames); i++ {
+		for j := i; j > 0 && tagNames[j] < tagNames[j-1]; j-- {
+			tagNames[j], tagNames[j-1] = tagNames[j-1], tagNames[j]
 		}
 	}
 
 	var autos []BoardLink
 	added := make(map[string]bool)
-	for _, ids := range tagMap {
-		for i := 0; i < len(ids); i++ {
-			for j := i + 1; j < len(ids); j++ {
-				key := linkPairKey(ids[i], ids[j])
-				if manualSet[key] || added[key] {
+	for _, tag := range tagNames {
+		idxs := tagMap[tag]
+		m := len(idxs)
+		if m < 2 {
+			continue
+		}
+		inTree := make([]bool, m)
+		inTree[0] = true
+		for step := 1; step < m; step++ {
+			bestU, bestV := -1, -1
+			bestD := float64(math.MaxFloat64)
+			for u := 0; u < m; u++ {
+				if !inTree[u] {
 					continue
 				}
-				added[key] = true
-				autos = append(autos, BoardLink{FromID: ids[i], ToID: ids[j], Auto: true})
+				cu := b.Cards[idxs[u]]
+				for v := 0; v < m; v++ {
+					if inTree[v] {
+						continue
+					}
+					cv := b.Cards[idxs[v]]
+					d := math.Hypot(float64(cv.X-cu.X), float64(cv.Y-cu.Y))
+					if d < bestD {
+						bestD = d
+						bestU = u
+						bestV = v
+					}
+				}
 			}
+			if bestV < 0 {
+				break
+			}
+			inTree[bestV] = true
+			idA := b.Cards[idxs[bestU]].ID
+			idB := b.Cards[idxs[bestV]].ID
+			key := linkPairKey(idA, idB)
+			if manualSet[key] || added[key] {
+				continue
+			}
+			added[key] = true
+			autos = append(autos, BoardLink{FromID: idA, ToID: idB, Auto: true})
 		}
 	}
 	b.autoLinks = autos
@@ -1876,7 +2068,6 @@ func (b *DetectiveBoard) deleteCardInternal(id string, notify bool) {
 		b.OnCardDeleted(deleted)
 	}
 }
-
 
 func (b *DetectiveBoard) findCard(id string) *BoardCard {
 	for i := range b.Cards {
@@ -2007,7 +2198,7 @@ func (b *DetectiveBoard) StepPhysics(dt, screenW, screenH float32) {
 	}
 
 	vp := b.activeViewport(screenW, screenH)
-	b.ensurePCBRoutes(vp)
+	b.ensurePCBRoutes()
 
 	if b.linkFromID != "" && b.liveLinkRope != nil {
 		if c := b.findCard(b.linkFromID); c != nil {
@@ -2018,7 +2209,6 @@ func (b *DetectiveBoard) StepPhysics(dt, screenW, screenH float32) {
 		}
 	}
 }
-
 
 // --- Панель управления ---
 
@@ -2087,7 +2277,6 @@ func (b *DetectiveBoard) toolbarButtons(tb rl.Rectangle) boardToolbarButtons {
 		fullBtn: fullBtn, closeBtn: closeBtn,
 	}
 }
-
 
 // --- Расчёт переполнения текста и геометрии ползунка с кешированием ---
 
@@ -2159,6 +2348,7 @@ func (b *DetectiveBoard) cardScrollbarGeom(c *BoardCard, rect rl.Rectangle, scal
 
 func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay bool) (consumed bool) {
 	b.flushPendingFiles()
+	b.flushAsyncLoads()
 	if !b.Open {
 		return false
 	}
@@ -2276,7 +2466,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 			return true
 		}
 
-				bar := b.editBarRect(vp)
+		bar := b.editBarRect(vp)
 		saveRect := rl.NewRectangle(bar.X+bar.Width-54, bar.Y+bar.Height-30, 48, 26)
 		inArea := rl.NewRectangle(bar.X+8, bar.Y+5, bar.Width-68, bar.Height-10)
 		cardRect, cardScale, _ := b.cardScreenRect(*card, vp)
@@ -2464,6 +2654,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 			return true
 		}
 		b.dragCardID = ""
+		b.rebuildAutoLinks()
 		b.save()
 		return true
 	}
@@ -2513,7 +2704,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 								bodyTop := rect.Y + headH + 4*effScale + nameFS + 4*effScale
 								bodyH := rect.Y + rect.Height - bodyTop - 6*effScale
 								lineStep := 11.8 * effScale
-								contentH := float32(strings.Count(tp.content, "\n")+1) * lineStep
+								contentH := float32(len(tp.lines)) * lineStep
 								if maxScr := contentH - bodyH; maxScr > 2 {
 									b.Cards[i].ScrollY = clampValFloat(b.Cards[i].ScrollY-wheel*22, 0, maxScr)
 									scrolledCard = true
@@ -2716,7 +2907,6 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 						return true
 					}
 				}
-
 
 				// Захват ползунка прокрутки (до перетаскивания самой карточки)
 				if boardCardKind(c) == boardFileKindNote {
@@ -2940,7 +3130,7 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 		uiBeginScissor(int32(cvp.X), int32(cvp.Y), int32(cvp.Width), int32(cvp.Height))
 	}
 
-	b.ensurePCBRoutes(vp)
+	b.ensurePCBRoutes()
 
 	cardMap := make(map[string]BoardCard, len(b.Cards))
 	for _, c := range b.Cards {
@@ -3036,7 +3226,6 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 		}
 	}
 
-
 	if hasOuterClip {
 		rl.EndScissorMode()
 	}
@@ -3067,8 +3256,8 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 
 func (b *DetectiveBoard) drawBoardGrid(cvp rl.Rectangle) {
 	step := 38.0 * b.Zoom
-	if step < 16 {
-		step = 16
+	for step < 26 {
+		step *= 2
 	}
 	vcx := cvp.X + cvp.Width*0.5
 	vcy := cvp.Y + cvp.Height*0.5
@@ -3427,9 +3616,13 @@ func (b *DetectiveBoard) drawScreenshotCardBody(c *BoardCard, rect rl.Rectangle,
 				)
 			}
 		} else {
+			msg := "Файл не найден"
+			if b.loadingTex[c.ImagePath] {
+				msg = "Загрузка..."
+			}
 			cMiss := ColMuted
 			cMiss.A = uint8(180 * alpha)
-			rl.DrawTextEx(b.Font, "Файл не найден", rl.NewVector2(imgBox.X+4, imgBox.Y+4), 10*effScale, 0.4, cMiss)
+			rl.DrawTextEx(b.Font, msg, rl.NewVector2(imgBox.X+4, imgBox.Y+4), 10*effScale, 0.4, cMiss)
 		}
 	}
 
@@ -3528,6 +3721,19 @@ func (b *DetectiveBoard) drawColorPicker(c BoardCard, vp rl.Rectangle, screenW, 
 }
 
 func (b *DetectiveBoard) drawCardLine(line string, x, y, fontSize, alpha float32, accent color.RGBA) {
+	if line == "" {
+		return
+	}
+	if strings.ContainsRune(line, '\r') {
+		line = strings.ReplaceAll(line, "\r", "")
+	}
+	if !strings.ContainsRune(line, '#') {
+		col := ColText
+		col.A = uint8(240 * alpha)
+		rl.DrawTextEx(b.Font, line, rl.NewVector2(x, y), fontSize, 0.4, col)
+		return
+	}
+
 	runes := []rune(line)
 	curX := x
 	i := 0
@@ -3763,7 +3969,6 @@ func (b *DetectiveBoard) drawEditBar(vp rl.Rectangle, mouse rl.Vector2) {
 	drawHubBtn(b.Font, saveRect, "ОК", 11, true, false, mouse, 1.0)
 }
 
-
 func (b *DetectiveBoard) drawStatusFooter(vp rl.Rectangle) {
 	msg := ""
 	col := ColMuted
@@ -3895,95 +4100,90 @@ func (b *DetectiveBoard) cardToScreenBoardCard(c BoardCard, vp rl.Rectangle) Boa
 	return sc
 }
 
-func (b *DetectiveBoard) buildPCBRoutingSig(cards []BoardCard, zoomPct int) string {
-	var sb strings.Builder
+func (b *DetectiveBoard) computePCBWorldHash() uint64 {
+	var h uint64 = 14695981039346656037
+	mix := func(v uint64) {
+		h ^= v
+		h *= 1099511628211
+	}
 	if b.AutoLinksOn {
-		sb.WriteString("A1|")
+		mix(1)
 	} else {
-		sb.WriteString("A0|")
+		mix(2)
 	}
-	sb.WriteString(fmt.Sprintf("Z%d|", zoomPct))
+	mix(uint64(len(b.Cards)))
+	var cardsAcc uint64
+	for _, c := range b.Cards {
+		ch := hashStringFNV64(c.ID)
+		ch = (ch ^ uint64(int64(math.Round(float64(c.X))))) * 1099511628211
+		ch = (ch ^ uint64(int64(math.Round(float64(c.Y))))) * 1099511628211
+		ch = (ch ^ uint64(int64(math.Round(float64(c.W))))) * 1099511628211
+		ch = (ch ^ uint64(int64(math.Round(float64(c.H))))) * 1099511628211
+		cardsAcc ^= ch
+	}
+	mix(cardsAcc)
 
-	cardParts := make([]string, len(cards))
-	for i, c := range cards {
-		cardParts[i] = fmt.Sprintf("%s:%d:%d:%d:%d",
-			c.ID,
-			int(math.Round(float64(c.X))),
-			int(math.Round(float64(c.Y))),
-			int(math.Round(float64(c.W))),
-			int(math.Round(float64(c.H))),
-		)
+	mix(uint64(len(b.ManualLinks)))
+	for _, l := range b.ManualLinks {
+		mix(hashStringFNV64(l.FromID))
+		mix(hashStringFNV64(l.ToID))
 	}
-	for i := 1; i < len(cardParts); i++ {
-		for j := i; j > 0 && cardParts[j] < cardParts[j-1]; j-- {
-			cardParts[j], cardParts[j-1] = cardParts[j-1], cardParts[j]
-		}
-	}
-	sb.WriteString(strings.Join(cardParts, ","))
-	sb.WriteString("|M:")
-
-	manParts := make([]string, len(b.ManualLinks))
-	for i, l := range b.ManualLinks {
-		manParts[i] = linkPairKey(l.FromID, l.ToID)
-	}
-	for i := 1; i < len(manParts); i++ {
-		for j := i; j > 0 && manParts[j] < manParts[j-1]; j-- {
-			manParts[j], manParts[j-1] = manParts[j-1], manParts[j]
-		}
-	}
-	sb.WriteString(strings.Join(manParts, ";"))
-
 	if b.AutoLinksOn {
-		sb.WriteString("|U:")
-		autoParts := make([]string, len(b.autoLinks))
-		for i, l := range b.autoLinks {
-			autoParts[i] = linkPairKey(l.FromID, l.ToID)
+		mix(uint64(len(b.autoLinks)))
+		for _, l := range b.autoLinks {
+			mix(hashStringFNV64(l.FromID))
+			mix(hashStringFNV64(l.ToID))
 		}
-		for i := 1; i < len(autoParts); i++ {
-			for j := i; j > 0 && autoParts[j] < autoParts[j-1]; j-- {
-				autoParts[j], autoParts[j-1] = autoParts[j-1], autoParts[j]
-			}
-		}
-		sb.WriteString(strings.Join(autoParts, ";"))
 	}
-	return sb.String()
+	return h
 }
 
-func (b *DetectiveBoard) ensurePCBRoutes(vp rl.Rectangle) {
-	// 1. Пины и порядок связей пересчитываются только при изменении самих карточек или связей
-	worldSig := b.buildPCBRoutingSig(b.Cards, 0)
-	if worldSig != b.pcbWorldSig || b.pcbPinPlan == nil {
-		var autos []BoardLink
-		if b.AutoLinksOn {
-			autos = b.autoLinks
-		}
-		b.pcbPinPlan, b.pcbUsedPins = assignPCBPinPairs(b.Cards, b.ManualLinks, autos)
-		b.pcbWorldSig = worldSig
-		b.pcbCacheSig = ""
-	}
-
-	// 2. Сами дорожки перестраиваются на экране строго между закреплёнными пинами
-	screenCards := make([]BoardCard, len(b.Cards))
-	for i, c := range b.Cards {
-		screenCards[i] = b.cardToScreenBoardCard(c, vp)
-	}
-
-	sig := b.buildPCBRoutingSig(screenCards, int(math.Round(float64(b.Zoom*100))))
-	if sig == b.pcbCacheSig && b.pcbPaths != nil {
+func (b *DetectiveBoard) ensurePCBRoutes() {
+	h := b.computePCBWorldHash()
+	if b.pcbReady && h == b.pcbWorldHash && b.pcbPaths != nil {
 		return
 	}
-
-	b.pcbPaths = routePCBPathsForPlan(screenCards, b.pcbPinPlan, b.Zoom)
-	b.pcbCacheSig = sig
+	var autos []BoardLink
+	if b.AutoLinksOn {
+		autos = b.autoLinks
+	}
+	b.pcbPaths, b.pcbUsedPins = buildWorldPCBRoutes(b.Cards, b.ManualLinks, autos)
+	b.pcbWorldHash = h
+	b.pcbReady = true
 }
 
-// pcbPathToScreen оставлена как тонкая обёртка: дорожки уже лежат в точных экранных пикселях.
 func (b *DetectiveBoard) pcbPathToScreen(rawPts []rl.Vector2, ca, cb BoardCard, vp rl.Rectangle) []rl.Vector2 {
-	return rawPts
+	n := len(rawPts)
+	if n < 2 {
+		return nil
+	}
+	out := make([]rl.Vector2, 0, n+2)
+	rectA, scaleA, _ := b.cardScreenRect(ca, vp)
+	rectB, scaleB, _ := b.cardScreenRect(cb, vp)
+
+	if scaleA < 0.995 {
+		p0x := rectA.X + rectA.Width*0.5 + (rawPts[0].X-ca.X)*b.Zoom*scaleA
+		p0y := rectA.Y + rectA.Height*0.5 + (rawPts[0].Y-ca.Y)*b.Zoom*scaleA
+		out = append(out, rl.NewVector2(p0x, p0y))
+	}
+	for _, wp := range rawPts {
+		sx, sy := b.worldToScreenRaw(wp.X, wp.Y, vp)
+		out = append(out, rl.NewVector2(sx, sy))
+	}
+	if scaleB < 0.995 {
+		last := rawPts[n-1]
+		p1x := rectB.X + rectB.Width*0.5 + (last.X-cb.X)*b.Zoom*scaleB
+		p1y := rectB.Y + rectB.Height*0.5 + (last.Y-cb.Y)*b.Zoom*scaleB
+		out = append(out, rl.NewVector2(p1x, p1y))
+	}
+	return out
 }
 
 func (b *DetectiveBoard) findHoveredPCBLink(mouse rl.Vector2, vp rl.Rectangle) (manualKey, autoKey string) {
-	b.ensurePCBRoutes(vp)
+	b.ensurePCBRoutes()
+	mx, my := b.screenToWorld(mouse.X, mouse.Y, vp)
+	wMouse := rl.NewVector2(mx, my)
+	hitDist := 6.5 / maxFloat(b.Zoom, 0.35)
 
 	checkList := func(list []BoardLink) string {
 		for _, l := range list {
@@ -3993,7 +4193,7 @@ func (b *DetectiveBoard) findHoveredPCBLink(mouse rl.Vector2, vp rl.Rectangle) (
 				continue
 			}
 			for i := 0; i < len(pts)-1; i++ {
-				if pointSegDist(mouse, pts[i], pts[i+1]) <= 6.5 {
+				if pointSegDist(wMouse, pts[i], pts[i+1]) <= hitDist {
 					return key
 				}
 			}
@@ -4163,9 +4363,14 @@ func (b *DetectiveBoard) getTextPreview(path string) boardTextPreview {
 	if tp, ok := b.textPreviewCache[path]; ok {
 		return tp
 	}
-	tp := readBoardTextPreview(path)
-	b.textPreviewCache[path] = tp
-	return tp
+	if !b.loadingTextPrev[path] {
+		b.loadingTextPrev[path] = true
+		go func(p string) {
+			tp := readBoardTextPreview(p)
+			b.pendingTextCh <- boardTextLoadResult{path: p, preview: tp}
+		}(path)
+	}
+	return boardTextPreview{errMsg: "Загрузка..."}
 }
 
 // ensureCardVisuals лениво подтягивает обложку для старых видео-карточек (и путь картинки для фото).
@@ -4178,14 +4383,7 @@ func (b *DetectiveBoard) ensureCardVisuals(c *BoardCard) {
 	case boardFileKindImage:
 		c.ImagePath = c.FilePath
 	case boardFileKindVideo:
-		if b.videoThumbTried[c.FilePath] {
-			return
-		}
-		b.videoThumbTried[c.FilePath] = true
-		if thumb, _, _, err := ExtractVideoThumbnail(c.FilePath); err == nil && thumb != "" {
-			c.ImagePath = thumb
-			b.save()
-		}
+		b.requestVideoThumb(c.ID, c.FilePath)
 	}
 }
 
@@ -4329,7 +4527,6 @@ func (b *DetectiveBoard) drawAudioCardBody(c *BoardCard, rect rl.Rectangle, head
 	}
 }
 
-
 func (b *DetectiveBoard) drawTextFileCardBody(c *BoardCard, rect rl.Rectangle, headH, effScale, alpha float32, accent color.RGBA, cvp rl.Rectangle, hasOuterClip bool) {
 	meta := b.getFileMeta(c.FilePath)
 	tp := b.getTextPreview(c.FilePath)
@@ -4363,7 +4560,7 @@ func (b *DetectiveBoard) drawTextFileCardBody(c *BoardCard, rect rl.Rectangle, h
 
 	fontSize := clampValFloat(9.2*effScale, 4.8, 11.0)
 	lineStep := 11.8 * effScale
-	lines := strings.Split(tp.content, "\n")
+	lines := tp.lines
 	contentH := float32(len(lines)) * lineStep
 	maxScr := contentH - bodyH
 	if maxScr < 0 {
@@ -4396,7 +4593,14 @@ func (b *DetectiveBoard) drawTextFileCardBody(c *BoardCard, rect rl.Rectangle, h
 		if ly+lineStep < bodyTop-2 {
 			continue
 		}
-		fit := truncateToWidth(b.Font, lines[i], fontSize, 0.2, rect.Width-pad*2-6)
+		rawLine := lines[i]
+		if len(rawLine) > 400 {
+			rs := []rune(rawLine)
+			if len(rs) > 160 {
+				rawLine = string(rs[:160])
+			}
+		}
+		fit := truncateToWidth(b.Font, rawLine, fontSize, 0.2, rect.Width-pad*2-6)
 		rl.DrawTextEx(b.Font, fit, rl.NewVector2(rect.X+pad, ly), fontSize, 0.2, cCode)
 	}
 	rl.EndScissorMode()
@@ -4418,7 +4622,6 @@ func (b *DetectiveBoard) drawTextFileCardBody(c *BoardCard, rect rl.Rectangle, h
 		rl.DrawRectangleRounded(rl.NewRectangle(barX-1.3, thumbY, 2.6, thumbH), 0.5, 4, bCol)
 	}
 }
-
 
 func (b *DetectiveBoard) drawGenericFileCardBody(c *BoardCard, rect rl.Rectangle, headH, effScale, alpha float32, accent color.RGBA) {
 	meta := b.getFileMeta(c.FilePath)

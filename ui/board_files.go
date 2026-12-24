@@ -40,6 +40,7 @@ type boardFileMeta struct {
 type boardTextPreview struct {
 	ready     bool
 	content   string
+	lines     []string
 	truncated bool
 	size      int64
 	errMsg    string
@@ -162,6 +163,7 @@ func readBoardTextPreview(path string) boardTextPreview {
 	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.ReplaceAll(s, "\t", "  ")
 	out.content = s
+	out.lines = strings.Split(s, "\n")
 	return out
 }
 

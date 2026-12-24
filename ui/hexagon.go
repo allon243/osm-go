@@ -269,6 +269,10 @@ func NewHexagonHub(font rl.Font, sharedChat *InvasiveChat) *HexagonHub {
 		return len(h.Board.Cards)
 	}
 
+	h.Pins.IsBoardOpen = func() bool {
+		return h.Board.Open
+	}
+
 	h.Pins.OnSendToBoard = func(text string) {
 		h.Board.OpenBoard(h.ScreenW, h.ScreenH)
 		h.Board.AddOrFocusNoteCard(text, true)
@@ -363,7 +367,7 @@ func NewHexagonHub(font rl.Font, sharedChat *InvasiveChat) *HexagonHub {
 
 	h.Sensor.OnFileDeleted = func(path string) {
 		if strings.EqualFold(h.Player.PlayingPath, path) {
-			h.Player.Stop() 
+			h.Player.Stop()
 		}
 		h.Board.RemoveFileCard(path)
 	}
@@ -469,7 +473,6 @@ func (h *HexagonHub) isMessagePinned(msgIdx int) (pinned bool, hasAtts bool) {
 	}
 	return false, false
 }
-
 
 func (h *HexagonHub) openBubbleOnBoard(text string) {
 	if strings.TrimSpace(text) == "" {
@@ -3625,18 +3628,26 @@ func (h *HexagonHub) hexRadiusForPoint(x, y float32) float32 {
 
 // truncateToWidth обрезает строку с ".." так, чтобы она гарантированно помещалась в maxW пикселей.
 func truncateToWidth(font rl.Font, text string, fontSize, spacing, maxW float32) string {
+	if maxW <= 0 || text == "" {
+		return ""
+	}
 	if rl.MeasureTextEx(font, text, fontSize, spacing).X <= maxW {
 		return text
 	}
 	runes := []rune(text)
-	for len(runes) > 1 {
-		runes = runes[:len(runes)-1]
-		cand := string(runes) + ".."
-		if rl.MeasureTextEx(font, cand, fontSize, spacing).X <= maxW {
-			return cand
+	lo, hi := 0, len(runes)-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if rl.MeasureTextEx(font, string(runes[:mid])+"..", fontSize, spacing).X <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
 	}
-	return ".."
+	if lo <= 0 {
+		return ".."
+	}
+	return string(runes[:lo]) + ".."
 }
 
 // drawHubStatus рисует нижнюю строку статуса по центру шестиугольника с безопасными отступами.
