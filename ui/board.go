@@ -424,6 +424,10 @@ func (b *DetectiveBoard) load() {
 	}
 	var data boardSaveData
 	if err := json.Unmarshal(raw, &data); err == nil {
+		for i := range data.Cards {
+			data.Cards[i].ImagePath = resolveMigratedOSMPath(data.Cards[i].ImagePath)
+			data.Cards[i].FilePath = resolveMigratedOSMPath(data.Cards[i].FilePath)
+		}
 		b.Cards = data.Cards
 		b.ManualLinks = data.Links
 		for i := range b.Cards {

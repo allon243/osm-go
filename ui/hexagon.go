@@ -937,7 +937,8 @@ func (h *HexagonHub) sendHubMessage() {
 	for i := range atts {
 		if atts[i].IsImage {
 			imgCount++
-			if strings.HasPrefix(strings.ToLower(atts[i].Path), sensorDir) {
+			attachmentPath := strings.ToLower(filepath.Clean(atts[i].Path))
+			if strings.HasPrefix(attachmentPath, sensorDir+string(os.PathSeparator)) {
 				if copied, err := copyChatShotFile(atts[i].Path); err == nil {
 					atts[i].Path = copied
 				}

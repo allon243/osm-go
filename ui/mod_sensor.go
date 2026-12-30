@@ -203,6 +203,8 @@ func (m *SensorModule) loadClips() {
 	}
 	valid := make([]ClipEntry, 0, len(loaded))
 	for _, c := range loaded {
+		c.ImagePath = resolveMigratedOSMPath(c.ImagePath)
+		c.FilePath = resolveMigratedOSMPath(c.FilePath)
 		if c.ImagePath != "" {
 			if _, err := os.Stat(c.ImagePath); err != nil {
 				continue
@@ -671,16 +673,20 @@ func isManagedOSMFile(path string) bool {
 		return false
 	}
 	clean := strings.ToLower(filepath.Clean(path))
-	subs := []string{"recordings", "sensor_shots", "voice_msgs", "board_shots"}
 	roots := []string{OSMMediaRoot(), OSMDataRoot(), defaultOSMDataRoot()}
 	for _, root := range roots {
 		if root == "" {
 			continue
 		}
-		for _, sub := range subs {
-			dir := strings.ToLower(filepath.Clean(filepath.Join(root, sub)))
-			if strings.HasPrefix(clean, dir+string(os.PathSeparator)) {
-				return true
+		for sub, folder := range osmPathFolders {
+			if folder != "media" {
+				continue
+			}
+			for _, base := range []string{root, filepath.Join(root, "media")} {
+				dir := strings.ToLower(filepath.Clean(filepath.Join(base, sub)))
+				if strings.HasPrefix(clean, dir+string(os.PathSeparator)) {
+					return true
+				}
 			}
 		}
 	}

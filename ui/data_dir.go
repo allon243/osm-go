@@ -3,6 +3,8 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,25 @@ var (
 	osmStorageLoaded bool
 	osmStorageCfg    osmStoragePaths
 )
+
+var osmPathFolders = map[string]string{
+	"avatar_config.json": "config",
+	"core_config.json":   "config",
+	"tts_config.json":    "config",
+	"voice_config.json":  "config",
+	"board.json":         "data",
+	"pins.json":          "data",
+	"memory_facts.json":  "data",
+	"monitor_pins.json":  "data",
+	"sensor_clips.json":  "data",
+	"chat_state.json":    "data",
+	"recordings":         "media",
+	"sensor_shots":       "media",
+	"board_shots":        "media",
+	"chat_shots":         "media",
+	"voice_msgs":         "media",
+	"video_thumbs":       "cache",
+}
 
 func defaultOSMDataRoot() string {
 	appData := os.Getenv("APPDATA")
@@ -51,15 +72,24 @@ func ensureStoragePathsLoaded() {
 	osmStorageLoaded = true
 
 	raw, err := os.ReadFile(storagePointerFile())
-	if err != nil {
-		return
+	if err == nil {
+		var cfg osmStoragePaths
+		if json.Unmarshal(raw, &cfg) == nil {
+			cfg.DataRoot = strings.TrimSpace(cfg.DataRoot)
+			cfg.MediaDir = strings.TrimSpace(cfg.MediaDir)
+			osmStorageCfg = cfg
+		}
 	}
-	var cfg osmStoragePaths
-	if json.Unmarshal(raw, &cfg) == nil {
-		cfg.DataRoot = strings.TrimSpace(cfg.DataRoot)
-		cfg.MediaDir = strings.TrimSpace(cfg.MediaDir)
-		osmStorageCfg = cfg
+
+	dataRoot := osmStorageCfg.DataRoot
+	if dataRoot == "" {
+		dataRoot = defaultOSMDataRoot()
 	}
+	mediaRoot := osmStorageCfg.MediaDir
+	if mediaRoot == "" {
+		mediaRoot = filepath.Join(dataRoot, "media")
+	}
+	migrateLegacyOSMData(dataRoot, mediaRoot)
 }
 
 func saveStoragePathsLocked() error {
@@ -93,7 +123,7 @@ func OSMMediaRoot() string {
 	if media != "" {
 		return media
 	}
-	return OSMDataRoot()
+	return filepath.Join(OSMDataRoot(), "media")
 }
 
 func HasCustomMediaDir() bool {
@@ -135,19 +165,191 @@ func SetOSMDataRoot(dir string) error {
 	return err
 }
 
-func isOSMMediaSubdir(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "recordings", "sensor_shots", "voice_msgs", "board_shots":
-		return true
+func resolveOSMDataPath(filename string) string {
+	folder := osmPathFolders[strings.ToLower(filepath.Base(strings.TrimSpace(filename)))]
+	switch folder {
+	case "media":
+		return filepath.Join(OSMMediaRoot(), filename)
+	case "config", "data", "cache":
+		return filepath.Join(OSMDataRoot(), folder, filename)
+	default:
+		return filepath.Join(OSMDataRoot(), filename)
 	}
-	return false
 }
 
-func resolveOSMDataPath(filename string) string {
-	if isOSMMediaSubdir(filename) {
-		return filepath.Join(OSMMediaRoot(), filename)
+func migrateLegacyOSMData(dataRoot, mediaRoot string) {
+	for name, folder := range osmPathFolders {
+		source := filepath.Join(dataRoot, name)
+		targetRoot := filepath.Join(dataRoot, folder)
+		if folder == "media" {
+			targetRoot = mediaRoot
+		}
+		if err := migrateOSMEntry(source, filepath.Join(targetRoot, name)); err != nil {
+			log.Printf("OSM data migration failed for %q: %v", source, err)
+		}
 	}
-	return filepath.Join(OSMDataRoot(), filename)
+}
+
+func migrateOSMEntry(source, target string) error {
+	if strings.EqualFold(filepath.Clean(source), filepath.Clean(target)) {
+		return nil
+	}
+	info, err := os.Lstat(source)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	if err := os.Rename(source, target); err == nil {
+		return nil
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	copied, err := copyOSMEntry(source, target, info)
+	if err != nil {
+		return err
+	}
+	if !copied {
+		return nil
+	}
+	return os.RemoveAll(source)
+}
+
+func copyOSMEntry(source, target string, info os.FileInfo) (bool, error) {
+	if info.IsDir() {
+		tmp, err := os.MkdirTemp(filepath.Dir(target), ".osm-migrate-*")
+		if err != nil {
+			return false, err
+		}
+		defer os.RemoveAll(tmp)
+		if err := copyOSMDirectory(source, tmp); err != nil {
+			return false, err
+		}
+		if _, err := os.Lstat(target); err == nil {
+			return false, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+		if err := os.Rename(tmp, target); err != nil {
+			if _, statErr := os.Lstat(target); statErr == nil {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("unsupported file type %s", info.Mode().Type())
+	}
+	input, err := os.Open(source)
+	if err != nil {
+		return false, err
+	}
+	defer input.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".osm-migrate-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, input); err != nil {
+		tmp.Close()
+		return false, err
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		if _, statErr := os.Lstat(target); statErr == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func copyOSMDirectory(source, target string) error {
+	entries, err := os.ReadDir(source)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		src := filepath.Join(source, entry.Name())
+		dst := filepath.Join(target, entry.Name())
+		info, err := os.Lstat(src)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := os.Mkdir(dst, info.Mode().Perm()); err != nil {
+				return err
+			}
+			if err := copyOSMDirectory(src, dst); err != nil {
+				return err
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsupported file type %s at %q", info.Mode().Type(), src)
+		}
+		if _, err := copyOSMEntry(src, dst, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveMigratedOSMPath(path string) string {
+	if path == "" {
+		return path
+	}
+	dataRoot := OSMDataRoot()
+	mediaRoot := OSMMediaRoot()
+	clean := filepath.Clean(path)
+	for name, folder := range osmPathFolders {
+		if folder != "media" && folder != "cache" {
+			continue
+		}
+		oldDir := filepath.Join(dataRoot, name)
+		rel, err := filepath.Rel(oldDir, clean)
+		if err != nil || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if _, err := os.Stat(clean); err == nil {
+			return path
+		}
+		newRoot := filepath.Join(dataRoot, folder)
+		if folder == "media" {
+			newRoot = mediaRoot
+		}
+		newPath := filepath.Join(newRoot, name, rel)
+		if _, err := os.Stat(newPath); err == nil {
+			return newPath
+		}
+	}
+	return path
 }
 
 func OpenFolderInExplorer(dir string) error {
@@ -175,13 +377,13 @@ type osmBrowseInfoW struct {
 }
 
 var (
-	osmDirShell32               = syscall.NewLazyDLL("shell32.dll")
-	osmDirOle32                 = syscall.NewLazyDLL("ole32.dll")
-	osmDirSHBrowseForFolderW    = osmDirShell32.NewProc("SHBrowseForFolderW")
-	osmDirSHGetPathFromIDListW  = osmDirShell32.NewProc("SHGetPathFromIDListW")
-	osmDirCoInitializeEx        = osmDirOle32.NewProc("CoInitializeEx")
-	osmDirCoUninitialize        = osmDirOle32.NewProc("CoUninitialize")
-	osmDirCoTaskMemFree         = osmDirOle32.NewProc("CoTaskMemFree")
+	osmDirShell32              = syscall.NewLazyDLL("shell32.dll")
+	osmDirOle32                = syscall.NewLazyDLL("ole32.dll")
+	osmDirSHBrowseForFolderW   = osmDirShell32.NewProc("SHBrowseForFolderW")
+	osmDirSHGetPathFromIDListW = osmDirShell32.NewProc("SHGetPathFromIDListW")
+	osmDirCoInitializeEx       = osmDirOle32.NewProc("CoInitializeEx")
+	osmDirCoUninitialize       = osmDirOle32.NewProc("CoUninitialize")
+	osmDirCoTaskMemFree        = osmDirOle32.NewProc("CoTaskMemFree")
 )
 
 func OpenFolderDialogWin(title string) string {
