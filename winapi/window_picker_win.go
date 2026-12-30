@@ -1,4 +1,4 @@
-package ui
+package winapi
 
 import (
 	"os"
@@ -41,9 +41,8 @@ var (
 	wpGetWindowThreadProcessId = wpUser32.NewProc("GetWindowThreadProcessId")
 	wpDwmGetWindowAttribute    = wpDwmapi.NewProc("DwmGetWindowAttribute")
 
-	wpShowWindow               = wpUser32.NewProc("ShowWindow")
-	wpSetForegroundWindow      = wpUser32.NewProc("SetForegroundWindow")
-
+	wpShowWindow          = wpUser32.NewProc("ShowWindow")
+	wpSetForegroundWindow = wpUser32.NewProc("SetForegroundWindow")
 )
 
 var (

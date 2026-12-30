@@ -1,4 +1,4 @@
-package ui
+package winapi
 
 import (
 	"fmt"
@@ -45,8 +45,8 @@ var (
 	procGetDIBits              = gdi32.NewProc("GetDIBits")
 	procGetObjectW             = gdi32.NewProc("GetObjectW")
 
-	shell32            = syscall.NewLazyDLL("shell32.dll")
-	procDragQueryFileW = shell32.NewProc("DragQueryFileW")
+	shell32                          = syscall.NewLazyDLL("shell32.dll")
+	procDragQueryFileW               = shell32.NewProc("DragQueryFileW")
 	procSHQueryUserNotificationState = shell32.NewProc("SHQueryUserNotificationState")
 
 	comdlg32             = syscall.NewLazyDLL("comdlg32.dll")
@@ -67,11 +67,11 @@ var (
 	procGlobalUnlock            = kernel32.NewProc("GlobalUnlock")
 	procGlobalSize              = kernel32.NewProc("GlobalSize")
 
-	procMonitorFromWindow          = user32.NewProc("MonitorFromWindow")
-	procGetMonitorInfoW            = user32.NewProc("GetMonitorInfoW")
-	procGetWindowRectWin           = user32.NewProc("GetWindowRect")
-	procGetClassNameWin            = user32.NewProc("GetClassNameW")
-	procIsIconicWin                = user32.NewProc("IsIconic")
+	procMonitorFromWindow = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW   = user32.NewProc("GetMonitorInfoW")
+	procGetWindowRectWin  = user32.NewProc("GetWindowRect")
+	procGetClassNameWin   = user32.NewProc("GetClassNameW")
+	procIsIconicWin       = user32.NewProc("IsIconic")
 )
 
 type ScreenPoint struct {
@@ -260,7 +260,6 @@ func SetWindowTopmost(hwnd unsafe.Pointer, topmost bool) {
 		swpNoMove|swpNoSize|swpNoActivate,
 	)
 }
-
 
 // OpenFileDialogWin открывает стандартный диалог Windows с выбором одного или нескольких файлов
 func OpenFileDialogWin() []string {

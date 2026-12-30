@@ -998,10 +998,48 @@ func (h *HexagonHub) ToggleVoice() {
 	}
 	if wavPath != "" {
 		h.Sensor.AddFileAttachment(wavPath)
-		if strings.TrimSpace(h.Chat.Editor.String()) == "" {
-			h.Chat.Editor.SetText("Голосовое сообщение")
+		if h.Voice.CurrentConfig().AutoSend {
+			if strings.TrimSpace(h.Chat.Editor.String()) == "" {
+				h.Chat.Editor.SetText("Голосовое сообщение")
+			}
+			h.sendHubMessage()
+		} else {
+			h.setHubStatus("Голос добавлен во вложения", 2.2)
 		}
-		h.sendHubMessage()
+	}
+}
+
+func (h *HexagonHub) StartVoicePTT() {
+	if h.Voice.Recording || h.Chat.IsThinking() {
+		return
+	}
+	h.TTS.Stop()
+	if err := h.Voice.Start(); err != nil {
+		h.Chat.AddMessage("Система", "Ошибка микрофона: "+err.Error())
+		return
+	}
+	h.MRI.PulseLobe(LobePerception, 0.9)
+}
+
+func (h *HexagonHub) StopVoicePTT() {
+	if !h.Voice.Recording {
+		return
+	}
+	wavPath, err := h.Voice.Stop()
+	if err != nil {
+		h.Chat.AddMessage("Система", "Ошибка сохранения голоса: "+err.Error())
+		return
+	}
+	if wavPath != "" {
+		h.Sensor.AddFileAttachment(wavPath)
+		if h.Voice.CurrentConfig().AutoSend {
+			if strings.TrimSpace(h.Chat.Editor.String()) == "" {
+				h.Chat.Editor.SetText("Голосовое сообщение")
+			}
+			h.sendHubMessage()
+		} else {
+			h.setHubStatus("Голос добавлен во вложения", 2.2)
+		}
 	}
 }
 
@@ -1869,7 +1907,7 @@ func (h *HexagonHub) DrawBeam(eyeX, eyeY float32) {
 
 	edgeA := rl.NewVector2(h.CenterX-px*maxHalfW, h.CenterY-py*maxHalfW)
 	edgeB := rl.NewVector2(h.CenterX+px*maxHalfW, h.CenterY+py*maxHalfW)
-	h.beam.Draw(rl.NewVector2(eyeX, eyeY), edgeA, edgeB, ColBorder, clamp01f(h.BeamAlpha/210.0), true)
+	h.beam.Draw(rl.NewVector2(eyeX, eyeY), edgeA, edgeB, activeBeamColor(), clamp01f(h.BeamAlpha/210.0), true)
 }
 
 func (h *HexagonHub) DrawBody() {

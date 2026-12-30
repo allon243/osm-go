@@ -1,4 +1,4 @@
-package ui
+package storage
 
 import (
 	"os"
@@ -67,10 +67,10 @@ func TestMigrateLegacyOSMDataAndResolveMovedMediaPath(t *testing.T) {
 		osmStorageMu.Unlock()
 	}()
 
-	if got := resolveMigratedOSMPath(legacyRecording); got != movedRecording {
-		t.Fatalf("resolveMigratedOSMPath() = %q, want %q", got, movedRecording)
+	if got := ResolveMigratedOSMPath(legacyRecording); got != movedRecording {
+		t.Fatalf("ResolveMigratedOSMPath() = %q, want %q", got, movedRecording)
 	}
-	if got := resolveMigratedOSMPath(legacyThumbnail); got != movedThumbnail {
-		t.Fatalf("resolveMigratedOSMPath() = %q, want %q", got, movedThumbnail)
+	if got := ResolveMigratedOSMPath(legacyThumbnail); got != movedThumbnail {
+		t.Fatalf("ResolveMigratedOSMPath() = %q, want %q", got, movedThumbnail)
 	}
 }

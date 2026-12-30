@@ -1542,6 +1542,27 @@ func (m *CoreModule) applySeedInput() {
 	}
 }
 
+func (m *CoreModule) ApplySeedExternal(seed string) error {
+	clean := strings.TrimSpace(seed)
+	if clean == "" {
+		return nil
+	}
+	m.pushUndo()
+	prev := m.Config.Traits
+	_, ok := m.Config.DecodeSeed(clean)
+	if !ok {
+		if n := len(m.undoStack); n > 0 {
+			m.undoStack = m.undoStack[:n-1]
+		}
+		return fmt.Errorf("некорректный сид Ядра")
+	}
+	m.recordGhostsFrom(prev)
+	m.SeedInput.SetText(m.Config.EncodeSeed())
+	m.saveConfig()
+	m.pulseMRI(LobeThought, 0.7)
+	return nil
+}
+
 func (m *CoreModule) randomizeSeed() {
 	m.pushUndo()
 	prev := m.Config.Traits
@@ -2582,7 +2603,7 @@ func (m *CoreModule) drawModelDropdown(cx, cy float32, mouse rl.Vector2, alphaMu
 		return ""
 	}
 
-	contentA := clamp01f((m.modelMenuAnim - 0.25) / 0.75) * alphaMul
+	contentA := clamp01f((m.modelMenuAnim-0.25)/0.75) * alphaMul
 	innerVP := rl.NewRectangle(cur.X+modelMenuPad, cur.Y+modelMenuPad, cur.Width-modelMenuPad*2, maxFloat(4, cur.Height-modelMenuPad*2))
 	if scrollable {
 		innerVP.Width -= 6
@@ -2907,7 +2928,7 @@ func (m *CoreModule) drawTraitsTab(cx, cy float32, alphaMul float32) {
 func drawUndoIcon(cx, cy, r float32, col color.RGBA) {
 	const segs = 12
 	startA := 0.35
-	endA := math.Pi*1.75
+	endA := math.Pi * 1.75
 	prev := rl.NewVector2(cx+r*float32(math.Cos(startA)), cy+r*float32(math.Sin(startA)))
 	for i := 1; i <= segs; i++ {
 		a := startA + (endA-startA)*float64(i)/float64(segs)

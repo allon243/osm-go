@@ -34,11 +34,13 @@ type ScreenCapture struct {
 	Active bool
 	Rect   rl.Rectangle
 
-	mode       int
-	dragMode   int
-	resizeMask int
-	dragAnchor rl.Vector2
-	startRect  rl.Rectangle
+	mode             int
+	dragMode         int
+	resizeMask       int
+	dragAnchor       rl.Vector2
+	startRect        rl.Rectangle
+	hasRect          bool
+	instantOnRelease bool
 
 	waitFrames   int
 	onDone       func(imgPath string, w, h int)
@@ -57,24 +59,21 @@ func NewScreenCapture(font rl.Font) *ScreenCapture {
 }
 
 func (c *ScreenCapture) Start(screenW, screenH float32, onDone func(imgPath string, w, h int)) {
+	c.StartWithInstant(screenW, screenH, CurrentAppSettings().Hotkeys.Presets.ShotAreaInstant, onDone)
+}
+
+func (c *ScreenCapture) StartWithInstant(screenW, screenH float32, instant bool, onDone func(imgPath string, w, h int)) {
 	c.Active = true
 	c.mode = capModeShot
 	c.waitFrames = 0
 	c.dragMode = capDragNone
 	c.resizeMask = 0
+	c.hasRect = false
+	c.instantOnRelease = instant
+	c.Rect = rl.Rectangle{}
 	c.onDone = onDone
 	c.onRegionDone = nil
 	c.onWindowDone = nil
-
-	w := float32(440)
-	h := float32(280)
-	if w > screenW-80 {
-		w = screenW - 80
-	}
-	if h > screenH-120 {
-		h = screenH - 120
-	}
-	c.Rect = rl.NewRectangle((screenW-w)*0.5, (screenH-h)*0.5, w, h)
 }
 
 func (c *ScreenCapture) StartFullScreen(screenW, screenH float32, onDone func(imgPath string, w, h int)) {
@@ -82,6 +81,8 @@ func (c *ScreenCapture) StartFullScreen(screenW, screenH float32, onDone func(im
 	c.mode = capModeShot
 	c.dragMode = capDragNone
 	c.resizeMask = 0
+	c.hasRect = true
+	c.instantOnRelease = true
 	c.onDone = onDone
 	c.onRegionDone = nil
 	c.onWindowDone = nil
@@ -89,35 +90,19 @@ func (c *ScreenCapture) StartFullScreen(screenW, screenH float32, onDone func(im
 	c.waitFrames = 2
 }
 
-// StartRegion открывает рамку выбора области записи (возвращает координаты без сохранения PNG).
+// StartRegion открывает выбор области записи протяжкой мыши (без сохранения PNG).
 func (c *ScreenCapture) StartRegion(screenW, screenH float32, initial RecordRegion, onDone func(RecordRegion)) {
 	c.Active = true
 	c.mode = capModeRegion
 	c.waitFrames = 0
 	c.dragMode = capDragNone
 	c.resizeMask = 0
+	c.hasRect = false
+	c.instantOnRelease = false
+	c.Rect = rl.Rectangle{}
 	c.onDone = nil
 	c.onRegionDone = onDone
 	c.onWindowDone = nil
-
-	if initial.IsArea() && initial.W >= int(capMinSize) && initial.H >= int(capMinSize) {
-		x := clampValFloat(float32(initial.X), 0, maxFloat(0, screenW-capMinSize))
-		y := clampValFloat(float32(initial.Y), 0, maxFloat(0, screenH-capMinSize))
-		w := clampValFloat(float32(initial.W), capMinSize, screenW-x)
-		h := clampValFloat(float32(initial.H), capMinSize, screenH-y)
-		c.Rect = rl.NewRectangle(x, y, w, h)
-		return
-	}
-
-	w := float32(640)
-	h := float32(360)
-	if w > screenW-80 {
-		w = screenW - 80
-	}
-	if h > screenH-120 {
-		h = screenH - 120
-	}
-	c.Rect = rl.NewRectangle((screenW-w)*0.5, (screenH-h)*0.5, w, h)
 }
 
 // StartWindowPick открывает выбор окна наведением и кликом ЛКМ по рабочему столу.
@@ -138,6 +123,7 @@ func (c *ScreenCapture) Cancel() {
 	c.Active = false
 	c.waitFrames = 0
 	c.dragMode = capDragNone
+	c.hasRect = false
 	c.onDone = nil
 	c.onRegionDone = nil
 	c.onWindowDone = nil
@@ -295,13 +281,24 @@ func (c *ScreenCapture) Update(screenW, screenH float32) {
 		c.Cancel()
 		return
 	}
-	if rl.IsKeyPressed(rl.KeyEnter) || rl.IsKeyPressed(rl.KeyKpEnter) || rl.IsKeyPressed(rl.KeySpace) {
+	if rl.IsMouseButtonPressed(rl.MouseButtonRight) {
+		if c.hasRect || c.dragMode != capDragNone {
+			c.hasRect = false
+			c.dragMode = capDragNone
+			c.resizeMask = 0
+			c.Rect = rl.Rectangle{}
+			return
+		}
+		c.Cancel()
+		return
+	}
+	if c.hasRect && c.dragMode == capDragNone &&
+		(rl.IsKeyPressed(rl.KeyEnter) || rl.IsKeyPressed(rl.KeyKpEnter) || rl.IsKeyPressed(rl.KeySpace)) {
 		c.triggerCapture()
 		return
 	}
 
 	mouse := uiMousePos()
-	bar, shootBtn, cancelBtn := c.controlsRect(screenW, screenH)
 
 	if c.dragMode != capDragNone {
 		if rl.IsMouseButtonDown(rl.MouseButtonLeft) {
@@ -317,9 +314,8 @@ func (c *ScreenCapture) Update(screenW, screenH float32) {
 				y1 := clampValFloat(minFloat(c.dragAnchor.Y, mouse.Y), 0, screenH)
 				x2 := clampValFloat(maxFloat(c.dragAnchor.X, mouse.X), 0, screenW)
 				y2 := clampValFloat(maxFloat(c.dragAnchor.Y, mouse.Y), 0, screenH)
-				if x2-x1 >= capMinSize && y2-y1 >= capMinSize {
-					c.Rect = rl.NewRectangle(x1, y1, x2-x1, y2-y1)
-				}
+				c.Rect = rl.NewRectangle(x1, y1, x2-x1, y2-y1)
+				c.hasRect = c.Rect.Width >= 4 && c.Rect.Height >= 4
 
 			case capDragResize:
 				left := c.startRect.X
@@ -343,42 +339,60 @@ func (c *ScreenCapture) Update(screenW, screenH float32) {
 			}
 			return
 		}
+
+		wasNew := c.dragMode == capDragNew
 		c.dragMode = capDragNone
 		c.resizeMask = 0
+		if wasNew {
+			if c.Rect.Width >= 16 && c.Rect.Height >= 16 {
+				c.hasRect = true
+				if c.mode == capModeShot && c.instantOnRelease {
+					c.triggerCapture()
+				}
+			} else {
+				c.hasRect = false
+				c.Rect = rl.Rectangle{}
+			}
+		}
 		return
 	}
 
 	if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
-		if rl.CheckCollisionPointRec(mouse, shootBtn) {
-			c.triggerCapture()
-			return
-		}
-		if rl.CheckCollisionPointRec(mouse, cancelBtn) {
-			c.Cancel()
-			return
-		}
-		if rl.CheckCollisionPointRec(mouse, bar) {
-			return
+		if c.hasRect {
+			bar, shootBtn, cancelBtn := c.controlsRect(screenW, screenH)
+			if rl.CheckCollisionPointRec(mouse, shootBtn) {
+				c.triggerCapture()
+				return
+			}
+			if rl.CheckCollisionPointRec(mouse, cancelBtn) {
+				c.Cancel()
+				return
+			}
+			if rl.CheckCollisionPointRec(mouse, bar) {
+				return
+			}
+
+			// 1. Тянем за любую грань или угол уже выделенной рамки
+			if mask := c.detectResizeMask(mouse); mask != 0 {
+				c.dragMode = capDragResize
+				c.resizeMask = mask
+				c.startRect = c.Rect
+				return
+			}
+
+			// 2. Тянем за внутреннюю область — перемещаем рамку
+			if rl.CheckCollisionPointRec(mouse, c.Rect) {
+				c.dragMode = capDragMove
+				c.dragAnchor = rl.NewVector2(mouse.X-c.Rect.X, mouse.Y-c.Rect.Y)
+				return
+			}
 		}
 
-		// 1. Тянем за любую грань или угол рамки (как окно Windows)
-		if mask := c.detectResizeMask(mouse); mask != 0 {
-			c.dragMode = capDragResize
-			c.resizeMask = mask
-			c.startRect = c.Rect
-			return
-		}
-
-		// 2. Тянем за внутреннюю область — перемещаем рамку
-		if rl.CheckCollisionPointRec(mouse, c.Rect) {
-			c.dragMode = capDragMove
-			c.dragAnchor = rl.NewVector2(mouse.X-c.Rect.X, mouse.Y-c.Rect.Y)
-			return
-		}
-
-		// 3. Тянем за пределами рамки — рисуем новую область
+		// 3. Зажимаем ЛКМ в любом свободном месте — рисуем область протяжкой
 		c.dragMode = capDragNew
 		c.dragAnchor = mouse
+		c.Rect = rl.NewRectangle(mouse.X, mouse.Y, 0, 0)
+		c.hasRect = false
 	}
 }
 
@@ -437,9 +451,32 @@ func (c *ScreenCapture) Draw(screenW, screenH float32) {
 		return
 	}
 
-	r := c.Rect
 	mouse := uiMousePos()
-	scrim := color.RGBA{2, 6, 23, 145}
+	scrim := color.RGBA{2, 6, 23, 140}
+
+	// До начала выделения: ровное затемнение и тонкий неоновый прицел по курсору
+	if !c.hasRect {
+		rl.DrawRectangleRec(rl.NewRectangle(0, 0, screenW, screenH), scrim)
+
+		crossCol := colBrightCyan
+		crossCol.A = 115
+		rl.DrawLineEx(rl.NewVector2(0, mouse.Y), rl.NewVector2(screenW, mouse.Y), 1.0, crossCol)
+		rl.DrawLineEx(rl.NewVector2(mouse.X, 0), rl.NewVector2(mouse.X, screenH), 1.0, crossCol)
+		rl.DrawCircleLines(int32(mouse.X), int32(mouse.Y), 5, colBrightCyan)
+
+		hint := "Зажмите ЛКМ и выделите область для снимка • ПКМ / Esc — отмена"
+		if c.mode == capModeRegion {
+			hint = "Зажмите ЛКМ и выделите область записи • ПКМ / Esc — отмена"
+		}
+		hw := rl.MeasureTextEx(c.Font, hint, 11, 0.5).X
+		hPill := rl.NewRectangle((screenW-hw)*0.5-12, 12, hw+24, 24)
+		rl.DrawRectangleRounded(hPill, 0.45, 8, ColBG)
+		rl.DrawRectangleRoundedLinesEx(hPill, 0.45, 8, 1, ColBorder)
+		rl.DrawTextEx(c.Font, hint, rl.NewVector2((screenW-hw)*0.5, 18.5), 11, 0.5, ColText)
+		return
+	}
+
+	r := c.Rect
 
 	// 4 затемнённых блока вокруг чистой области вырезки
 	rl.DrawRectangleRec(rl.NewRectangle(0, 0, screenW, r.Y), scrim)
@@ -450,13 +487,28 @@ func (c *ScreenCapture) Draw(screenW, screenH float32) {
 	// Неоновая рамка области
 	rl.DrawRectangleLinesEx(r, 1.8, colBrightCyan)
 
-	// Подсветка граней и углов при наведении
+	// Пока пользователь тянет новую область — показываем только компактный размер у угла
+	if c.dragMode == capDragNew {
+		dimText := fmt.Sprintf("%dx%d", int(r.Width)&^1, int(r.Height)&^1)
+		dw := rl.MeasureTextEx(c.Font, dimText, 11, 0.5).X
+		px := clampValFloat(r.X+r.Width-dw-14, 10, screenW-dw-22)
+		py := r.Y + r.Height + 8
+		if py+22 > screenH-8 {
+			py = maxFloat(8, r.Y-28)
+		}
+		pill := rl.NewRectangle(px, py, dw+16, 22)
+		rl.DrawRectangleRounded(pill, 0.4, 6, ColBG)
+		rl.DrawRectangleRoundedLinesEx(pill, 0.4, 6, 1.1, colBrightCyan)
+		rl.DrawTextEx(c.Font, dimText, rl.NewVector2(pill.X+8, pill.Y+5.5), 11, 0.5, colBrightCyan)
+		return
+	}
+
+	// Подсветка граней и углов при наведении (ручной режим и выбор области записи)
 	hoverMask := c.resizeMask
 	if c.dragMode == capDragNone {
 		hoverMask = c.detectResizeMask(mouse)
 	}
 
-	// 4 угловых маркера и 4 боковых ползунка
 	handles := []struct {
 		x, y float32
 		mask int
@@ -484,11 +536,10 @@ func (c *ScreenCapture) Draw(screenW, screenH float32) {
 		rl.DrawRectangleLinesEx(hRect, 1.4, col)
 	}
 
-	// Верхняя подсказка
-	hint := "Тяните за центр или грани/углы • Enter — снять • Esc — отмена"
+	hint := "Подгоните рамку • Enter — снять • ПКМ — заново • Esc — отмена"
 	btnLbl := "СНЯТЬ"
 	if c.mode == capModeRegion {
-		hint = "Тяните за центр или грани/углы • Enter — выбрать область • Esc — отмена"
+		hint = "Подгоните рамку • Enter — выбрать область • ПКМ — заново • Esc — отмена"
 		btnLbl = "ВЫБРАТЬ"
 	}
 	hw := rl.MeasureTextEx(c.Font, hint, 11, 0.5).X
@@ -497,7 +548,6 @@ func (c *ScreenCapture) Draw(screenW, screenH float32) {
 	rl.DrawRectangleRoundedLinesEx(hPill, 0.45, 8, 1, ColBorder)
 	rl.DrawTextEx(c.Font, hint, rl.NewVector2((screenW-hw)*0.5, 18.5), 11, 0.5, ColText)
 
-	// Плавающая панель управления под рамкой
 	bar, shootBtn, cancelBtn := c.controlsRect(screenW, screenH)
 	rl.DrawRectangleRounded(bar, 0.4, 8, ColBG)
 	rl.DrawRectangleRoundedLinesEx(bar, 0.4, 8, 1.2, ColBorder)

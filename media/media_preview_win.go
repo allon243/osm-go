@@ -1,4 +1,4 @@
-package ui
+package media
 
 import (
 	"crypto/sha1"
@@ -10,9 +10,11 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"osm/storage"
 )
 
-var procShellExecuteW = shell32.NewProc("ShellExecuteW")
+var procShellExecuteW = syscall.NewLazyDLL("shell32.dll").NewProc("ShellExecuteW")
 
 // OpenFileWithSystem открывает файл стандартным приложением Windows без окна консоли.
 func OpenFileWithSystem(path string) error {
@@ -54,7 +56,7 @@ func ExtractVideoThumbnail(videoPath string) (string, int, int, error) {
 	if videoPath == "" {
 		return "", 0, 0, fmt.Errorf("пустой путь")
 	}
-	thumbsDir := resolveOSMDataPath("video_thumbs")
+	thumbsDir := storage.ResolveOSMDataPath("video_thumbs")
 	if err := os.MkdirAll(thumbsDir, 0755); err != nil {
 		return "", 0, 0, err
 	}
@@ -63,7 +65,7 @@ func ExtractVideoThumbnail(videoPath string) (string, int, int, error) {
 	thumbPath := filepath.Join(thumbsDir, "thumb_"+hex.EncodeToString(sum[:8])+".png")
 
 	// Если превью уже есть в кэше — сразу возвращаем
-	if w, h := probeImageSize(thumbPath); w > 0 && h > 0 {
+	if w, h := ProbeImageSize(thumbPath); w > 0 && h > 0 {
 		return thumbPath, w, h, nil
 	}
 
@@ -92,7 +94,7 @@ func ExtractVideoThumbnail(videoPath string) (string, int, int, error) {
 		}
 	}
 
-	w, h := probeImageSize(thumbPath)
+	w, h := ProbeImageSize(thumbPath)
 	if w <= 0 || h <= 0 {
 		return "", 0, 0, fmt.Errorf("превью-кадр повреждён")
 	}

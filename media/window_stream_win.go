@@ -1,4 +1,4 @@
-package ui
+package media
 
 import (
 	"fmt"
@@ -9,16 +9,20 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"osm/winapi"
 )
 
 var (
-	wsGdi32 = syscall.NewLazyDLL("gdi32.dll")
-	wsWinmm = syscall.NewLazyDLL("winmm.dll")
+	wsUser32 = syscall.NewLazyDLL("user32.dll")
+	wsGdi32  = syscall.NewLazyDLL("gdi32.dll")
+	wsWinmm  = syscall.NewLazyDLL("winmm.dll")
 
-	wsPrintWindow        = wpUser32.NewProc("PrintWindow")
-	wsGetCursorInfo      = wpUser32.NewProc("GetCursorInfo")
-	wsGetIconInfo        = wpUser32.NewProc("GetIconInfo")
-	wsDrawIconEx         = wpUser32.NewProc("DrawIconEx")
+	wsPrintWindow        = wsUser32.NewProc("PrintWindow")
+	wsGetCursorInfo      = wsUser32.NewProc("GetCursorInfo")
+	wsGetIconInfo        = wsUser32.NewProc("GetIconInfo")
+	wsDrawIconEx         = wsUser32.NewProc("DrawIconEx")
+	wsGetWindowRect      = wsUser32.NewProc("GetWindowRect")
 	wsCreateCompatibleDC = wsGdi32.NewProc("CreateCompatibleDC")
 	wsDeleteDC           = wsGdi32.NewProc("DeleteDC")
 	wsCreateDIBSection   = wsGdi32.NewProc("CreateDIBSection")
@@ -27,6 +31,13 @@ var (
 	wsTimeBeginPeriod    = wsWinmm.NewProc("timeBeginPeriod")
 	wsTimeEndPeriod      = wsWinmm.NewProc("timeEndPeriod")
 )
+
+type wsRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
 
 type wsBitmapInfoHeader struct {
 	BiSize          uint32
@@ -90,17 +101,17 @@ type WindowFrameStreamer struct {
 }
 
 func StartWindowFrameStreamer(hwnd uintptr, fps int) (*WindowFrameStreamer, error) {
-	if hwnd == 0 || !IsWindowAlive(hwnd) {
+	if hwnd == 0 || !winapi.IsWindowAlive(hwnd) {
 		return nil, fmt.Errorf("выбранное окно закрыто")
 	}
-	if IsWindowMinimized(hwnd) {
+	if winapi.IsWindowMinimized(hwnd) {
 		return nil, fmt.Errorf("выбранное окно свёрнуто")
 	}
 	if fps <= 0 {
 		fps = 30
 	}
 
-	_, _, visW, visH, ok := GetWindowRectByHWND(hwnd)
+	_, _, visW, visH, ok := winapi.GetWindowRectByHWND(hwnd)
 	if !ok {
 		return nil, fmt.Errorf("не удалось получить границы окна")
 	}
@@ -234,7 +245,6 @@ func (s *WindowFrameStreamer) serve() {
 	}
 }
 
-
 func (s *WindowFrameStreamer) captureLoop(firstReady chan struct{}) {
 	defer close(s.capDone)
 	runtime.LockOSThread()
@@ -317,9 +327,9 @@ func (s *WindowFrameStreamer) captureLoop(firstReady chan struct{}) {
 		t0 := time.Now()
 		captured := false
 
-		if IsWindowAlive(s.HWND) && !IsWindowMinimized(s.HWND) {
-			var rawRc wpRect
-			if okRaw, _, _ := wpGetWindowRect.Call(s.HWND, uintptr(unsafe.Pointer(&rawRc))); okRaw != 0 {
+		if winapi.IsWindowAlive(s.HWND) && !winapi.IsWindowMinimized(s.HWND) {
+			var rawRc wsRect
+			if okRaw, _, _ := wsGetWindowRect.Call(s.HWND, uintptr(unsafe.Pointer(&rawRc))); okRaw != 0 {
 				rawX := int(rawRc.Left)
 				rawY := int(rawRc.Top)
 				rawW := int(rawRc.Right - rawRc.Left)
@@ -331,7 +341,7 @@ func (s *WindowFrameStreamer) captureLoop(firstReady chan struct{}) {
 						ret, _, _ = wsPrintWindow.Call(s.HWND, memDC, 0)
 					}
 					if ret != 0 {
-						visX, visY, visW, visH, okVis := GetWindowRectByHWND(s.HWND)
+						visX, visY, visW, visH, okVis := winapi.GetWindowRectByHWND(s.HWND)
 						if !okVis {
 							visX, visY, visW, visH = rawX, rawY, rawW, rawH
 						}

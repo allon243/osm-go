@@ -1,4 +1,4 @@
-package ui
+package media
 
 import (
 	"fmt"
@@ -11,6 +11,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"osm/storage"
+	"osm/winapi"
 )
 
 // RecordRegion задаёт область экрана для записи.
@@ -90,7 +93,6 @@ var gpuEncoderCandidates = []gpuEncoderSpec{
 		},
 	},
 }
-
 
 var cpuFallbackEncoder = gpuEncoderSpec{
 	codec:  "libx264",
@@ -271,7 +273,7 @@ func (r *ScreenRecorder) Start() error {
 		return err
 	}
 
-	outDir := resolveOSMDataPath("recordings")
+	outDir := storage.ResolveOSMDataPath("recordings")
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return fmt.Errorf("не удалось создать папку записей: %w", err)
 	}
@@ -288,11 +290,20 @@ func (r *ScreenRecorder) Start() error {
 
 	enc := detectBestVideoEncoder(ffmpegPath)
 
+	// Ищем микрофон заранее, до старта стримеров, чтобы не создавать задержку
+	var micDev string
+	if r.Config.RecordMic {
+		micDev = detectDefaultMicDevice(ffmpegPath)
+		if micDev == "" {
+			return fmt.Errorf("микрофон не найден")
+		}
+	}
+
 	// Динамический захват окна (PrintWindow PW_RENDERFULLCONTENT)
 	// Ограничиваем поток BGRA по TCP до 30 FPS — выше 30 FPS PrintWindow перегружает DWM и звук.
 	var winStream *WindowFrameStreamer
 	if r.Config.WindowHWND != 0 {
-		if live := GetWindowTitleByHWND(r.Config.WindowHWND); live != "" {
+		if live := winapi.GetWindowTitleByHWND(r.Config.WindowHWND); live != "" {
 			r.Config.WindowTitle = live
 		}
 		streamFPS := fps
@@ -304,7 +315,6 @@ func (r *ScreenRecorder) Start() error {
 			return err
 		}
 	}
-
 
 	cleanupStreams := func(lb *LoopbackStreamer) {
 		if winStream != nil {
@@ -325,17 +335,7 @@ func (r *ScreenRecorder) Start() error {
 		}
 	}
 
-	// Ищем микрофон, если нужен
-	var micDev string
-	if r.Config.RecordMic {
-		micDev = detectDefaultMicDevice(ffmpegPath)
-		if micDev == "" {
-			cleanupStreams(lb)
-			return fmt.Errorf("микрофон не найден")
-		}
-	}
-
-	sw, sh := GetPrimaryScreenSize()
+	sw, sh := winapi.GetPrimaryScreenSize()
 	args := []string{"-y"}
 	srcH := sh
 	useDDA := winStream == nil
@@ -344,20 +344,20 @@ func (r *ScreenRecorder) Start() error {
 	micIdx := -1
 	sysIdx := -1
 
-		// 1. Сначала открываем микрофон (dshow) с безопасным буфером 150 мс против хрипов
+	// 1. Сначала открываем микрофон (dshow) с безопасным буфером 150 мс
 	if micDev != "" {
 		micIdx = nextIdx
 		nextIdx++
 		args = append(args,
 			"-analyzeduration", "100000",
 			"-f", "dshow",
+			"-rtbufsize", "64M",
 			"-audio_buffer_size", "150",
 			"-i", "audio="+micDev,
 		)
 	}
 
-
-	// 2. Системный звук (WASAPI Loopback TCP) с минимальным буфером анализа (формат уже известен)
+	// 2. Системный звук (WASAPI Loopback TCP) с минимальным анализом
 	if lb != nil {
 		sysIdx = nextIdx
 		nextIdx++
@@ -371,9 +371,9 @@ func (r *ScreenRecorder) Start() error {
 		)
 	}
 
-	// 3. Видео открываем последним — сразу после этого стартует кодирование без 3-секундной паузы
+	// 3. Видео открываем последним — кодирование стартует сразу с первого кадра без чёрного экрана и лагов
 	vidIdx := nextIdx
-		if winStream != nil {
+	if winStream != nil {
 		srcH = winStream.Height
 		args = append(args,
 			"-analyzeduration", "0",
@@ -383,7 +383,7 @@ func (r *ScreenRecorder) Start() error {
 			"-framerate", strconv.Itoa(winStream.FPS),
 			"-i", winStream.TCPAddr,
 		)
-	}else {
+	} else {
 		dda := fmt.Sprintf("ddagrab=framerate=%d:draw_mouse=1", fps)
 		if r.Config.Region.IsArea() {
 			ox := r.Config.Region.X
@@ -445,13 +445,12 @@ func (r *ScreenRecorder) Start() error {
 		args = append(args, "-fps_mode", "cfr", "-r", strconv.Itoa(fps))
 	}
 
-
 	// Маппинг видео и аудио по реальным индексам входов
 	vidMap := fmt.Sprintf("%d:v", vidIdx)
 	switch {
 	case sysIdx >= 0 && micIdx >= 0:
 		fc := fmt.Sprintf(
-			"[%d:a]asetpts=PTS-STARTPTS,aresample=48000:async=1000:min_hard_comp=0.5,volume=0.5[sys];[%d:a]asetpts=PTS-STARTPTS,aresample=48000:async=1000:min_hard_comp=0.5,volume=1.15[mic];[sys][mic]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,alimiter=limit=0.95:attack=5:release=50[aout]",
+			"[%d:a]asetpts=PTS-STARTPTS,aresample=48000:async=1000:min_hard_comp=0.5:first_pts=0,volume=0.5[sys];[%d:a]asetpts=PTS-STARTPTS,aresample=48000:async=1000:min_hard_comp=0.5:first_pts=0,volume=1.15[mic];[sys][mic]amix=inputs=2:duration=shortest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[aout]",
 			sysIdx, micIdx,
 		)
 		args = append(args,
@@ -473,14 +472,8 @@ func (r *ScreenRecorder) Start() error {
 		args = append(args, "-map", vidMap)
 	}
 
-
 	args = append(args, enc.argsFn(crf)...)
-	if sysIdx >= 0 || micIdx >= 0 {
-		args = append(args, "-shortest")
-	}
-	args = append(args, outPath)
-
-
+	args = append(args, "-g", strconv.Itoa(fps), "-movflags", "+faststart", outPath)
 
 	cmd := exec.Command(ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -538,7 +531,7 @@ func (r *ScreenRecorder) Stop() (string, error) {
 	r.doneCh = nil
 	r.mu.Unlock()
 
-		if stdin != nil {
+	if stdin != nil {
 		_, _ = io.WriteString(stdin, "q\n")
 		_ = stdin.Close()
 	}
@@ -569,10 +562,90 @@ func (r *ScreenRecorder) Stop() (string, error) {
 		}
 	}
 
+	if outPath != "" {
+		if ff, err := findFFmpegPath(); err == nil {
+			trimLeadingVideoGap(ff, outPath)
+		}
+	}
 
 	r.mu.Lock()
 	r.lastOutput = outPath
 	r.mu.Unlock()
 
 	return outPath, nil
+}
+
+// probeFirstVideoPTS возвращает время (в секундах) первого видеокадра.
+func probeFirstVideoPTS(ffmpegPath, mp4Path string) float64 {
+	cmd := exec.Command(
+		ffmpegPath,
+		"-hide_banner",
+		"-i", mp4Path,
+		"-map", "0:v:0",
+		"-frames:v", "1",
+		"-vf", "showinfo",
+		"-f", "null", "-",
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, _ := cmd.CombinedOutput()
+
+	for _, line := range strings.Split(string(out), "\n") {
+		idx := strings.Index(line, "pts_time:")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[idx+len("pts_time:"):])
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		if v, err := strconv.ParseFloat(fields[0], 64); err == nil && v >= 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// trimLeadingVideoGap без перекодирования срезает пустое начало, если звук стартовал раньше первого кадра.
+func trimLeadingVideoGap(ffmpegPath, mp4Path string) {
+	firstPTS := probeFirstVideoPTS(ffmpegPath, mp4Path)
+	if firstPTS <= 0.06 {
+		return
+	}
+
+	cutAt := firstPTS - 0.005
+	if cutAt <= 0 {
+		return
+	}
+
+	tmpPath := mp4Path + ".trim.mp4"
+	cmd := exec.Command(
+		ffmpegPath,
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-ss", fmt.Sprintf("%.3f", cutAt),
+		"-i", mp4Path,
+		"-map", "0:v:0",
+		"-map", "0:a?",
+		"-c", "copy",
+		"-avoid_negative_ts", "make_zero",
+		"-movflags", "+faststart",
+		tmpPath,
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+
+	if info, err := os.Stat(tmpPath); err == nil && info.Size() > 0 {
+		if err := os.Rename(tmpPath, mp4Path); err != nil {
+			_ = os.Remove(tmpPath)
+		} else {
+			fmt.Printf("OSM RECORDER: срезано пустое начало (%.2fs)\n", firstPTS)
+		}
+	} else {
+		_ = os.Remove(tmpPath)
+	}
 }

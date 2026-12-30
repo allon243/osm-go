@@ -19,6 +19,10 @@ func main() {
 			avatar.RequestExit()
 			return
 		}
+		if lower == "настройки" || lower == "settings" {
+			avatar.OpenSettings()
+			return
+		}
 		avatar.Wake()
 
 		// Забираем вложения текущего сообщения (если были прикреплены в хабе)

@@ -1,4 +1,4 @@
-package ui
+package winapi
 
 import (
 	"fmt"
@@ -91,7 +91,7 @@ type nvmlMemory struct {
 	Used  uint64
 }
 
-type nvmlReader struct {
+type NVMLReader struct {
 	ready         bool
 	utilFailed    bool
 	utilErrLogged bool
@@ -108,7 +108,7 @@ type nvmlReader struct {
 	gpuName       string
 }
 
-func newNVMLReader() *nvmlReader {
+func NewNVMLReader() *NVMLReader {
 	candidates := []string{"nvml.dll"}
 	if pf := os.Getenv("ProgramFiles"); pf != "" {
 		candidates = append(candidates, filepath.Join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll"))
@@ -123,10 +123,10 @@ func newNVMLReader() *nvmlReader {
 		}
 	}
 	if dll == nil {
-		return &nvmlReader{}
+		return &NVMLReader{}
 	}
 
-	r := &nvmlReader{
+	r := &NVMLReader{
 		dll:       dll,
 		pInit:     dll.NewProc("nvmlInit_v2"),
 		pShutdown: dll.NewProc("nvmlShutdown"),
@@ -139,10 +139,10 @@ func newNVMLReader() *nvmlReader {
 	}
 
 	if r.pInit.Find() != nil || r.pCount.Find() != nil || r.pHandle.Find() != nil || r.pTemp.Find() != nil {
-		return &nvmlReader{}
+		return &NVMLReader{}
 	}
 	if ret, _, _ := r.pInit.Call(); ret != 0 {
-		return &nvmlReader{}
+		return &NVMLReader{}
 	}
 
 	var count uint32
@@ -150,7 +150,7 @@ func newNVMLReader() *nvmlReader {
 		if r.pShutdown.Find() == nil {
 			r.pShutdown.Call()
 		}
-		return &nvmlReader{}
+		return &NVMLReader{}
 	}
 
 	var dev uintptr
@@ -158,7 +158,7 @@ func newNVMLReader() *nvmlReader {
 		if r.pShutdown.Find() == nil {
 			r.pShutdown.Call()
 		}
-		return &nvmlReader{}
+		return &NVMLReader{}
 	}
 
 	r.device = dev
@@ -173,14 +173,18 @@ func newNVMLReader() *nvmlReader {
 	return r
 }
 
-func (r *nvmlReader) Close() {
+func (r *NVMLReader) IsReady() bool {
+	return r != nil && r.ready
+}
+
+func (r *NVMLReader) Close() {
 	if r != nil && r.ready && r.pShutdown != nil && r.pShutdown.Find() == nil {
 		r.pShutdown.Call()
 		r.ready = false
 	}
 }
 
-func (r *nvmlReader) Read(out *ThermalSnapshot) (gotTemp, gotLoad bool) {
+func (r *NVMLReader) Read(out *ThermalSnapshot) (gotTemp, gotLoad bool) {
 	if r == nil || !r.ready || r.device == 0 {
 		return false, false
 	}
@@ -238,7 +242,7 @@ func cStringBytes(b []byte) string {
 
 // --- Запасной путь для NVIDIA через nvidia-smi (только если NVML полностью недоступен) ---
 
-func readNvidiaSMIFallback(out *ThermalSnapshot) (gotTemp, gotLoad bool) {
+func ReadNvidiaSMIFallback(out *ThermalSnapshot) (gotTemp, gotLoad bool) {
 	smiPath, err := exec.LookPath("nvidia-smi")
 	if err != nil {
 		if pf := os.Getenv("ProgramFiles"); pf != "" {
@@ -299,29 +303,29 @@ func readNvidiaSMIFallback(out *ThermalSnapshot) (gotTemp, gotLoad bool) {
 
 // --- WMI-сенсоры температуры ЦП (и запасной GPU при наличии Libre/OpenHardwareMonitor) ---
 
-type wmiThermalReader struct {
+type WMIThermalReader struct {
 	locator    *ole.IDispatch
 	unknown    *ole.IUnknown
 	cpuSrcHint int // 0 = автопоиск, 1 = LHM, 2 = OHM, 3 = MSAcpi, 4 = ThermalZoneInfo
 }
 
-func newWMIThermalReader() *wmiThermalReader {
+func NewWMIThermalReader() *WMIThermalReader {
 	unk, err := oleutil.CreateObject("WbemScripting.SWbemLocator")
 	if err != nil || unk == nil {
-		return &wmiThermalReader{}
+		return &WMIThermalReader{}
 	}
 	loc, err := unk.QueryInterface(ole.IID_IDispatch)
 	if err != nil || loc == nil {
 		unk.Release()
-		return &wmiThermalReader{}
+		return &WMIThermalReader{}
 	}
-	return &wmiThermalReader{
+	return &WMIThermalReader{
 		unknown: unk,
 		locator: loc,
 	}
 }
 
-func (w *wmiThermalReader) Close() {
+func (w *WMIThermalReader) Close() {
 	if w == nil {
 		return
 	}
@@ -335,7 +339,7 @@ func (w *wmiThermalReader) Close() {
 	}
 }
 
-func (w *wmiThermalReader) Read(out *ThermalSnapshot, needGPU bool) {
+func (w *WMIThermalReader) Read(out *ThermalSnapshot, needGPU bool) {
 	if w == nil || w.locator == nil {
 		return
 	}
@@ -367,7 +371,7 @@ func (w *wmiThermalReader) Read(out *ThermalSnapshot, needGPU bool) {
 	}
 }
 
-func (w *wmiThermalReader) queryHardwareMonitor(namespace, label string, out *ThermalSnapshot, needGPU bool) bool {
+func (w *WMIThermalReader) queryHardwareMonitor(namespace, label string, out *ThermalSnapshot, needGPU bool) bool {
 	svcRaw, err := oleutil.CallMethod(w.locator, "ConnectServer", nil, namespace)
 	if err != nil || svcRaw == nil {
 		return false
@@ -460,7 +464,7 @@ func (w *wmiThermalReader) queryHardwareMonitor(namespace, label string, out *Th
 	return out.HasCPUTemp
 }
 
-func (w *wmiThermalReader) queryACPIThermal(out *ThermalSnapshot) bool {
+func (w *WMIThermalReader) queryACPIThermal(out *ThermalSnapshot) bool {
 	svcRaw, err := oleutil.CallMethod(w.locator, "ConnectServer", nil, `root\WMI`)
 	if err != nil || svcRaw == nil {
 		return false
@@ -509,7 +513,7 @@ func (w *wmiThermalReader) queryACPIThermal(out *ThermalSnapshot) bool {
 	return false
 }
 
-func (w *wmiThermalReader) queryPerfThermalZone(out *ThermalSnapshot) bool {
+func (w *WMIThermalReader) queryPerfThermalZone(out *ThermalSnapshot) bool {
 	svcRaw, err := oleutil.CallMethod(w.locator, "ConnectServer", nil, `root\cimv2`)
 	if err != nil || svcRaw == nil {
 		return false
@@ -646,7 +650,7 @@ func variantToFloat64(v *ole.VARIANT) (float64, bool) {
 	return 0, false
 }
 
-func shortGPUName(full string) string {
+func ShortGPUName(full string) string {
 	s := strings.TrimSpace(full)
 	s = strings.TrimPrefix(s, "NVIDIA ")
 	s = strings.TrimPrefix(s, "GeForce ")

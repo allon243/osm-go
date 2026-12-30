@@ -363,26 +363,26 @@ func (m *MonitorModule) ThermalSummary() ThermalSnapshot {
 }
 
 func mergeThermalWithPDH(th ThermalSnapshot, gs gpuTotalSnapshot, now int64) ThermalSnapshot {
-	freshPDH := gs.hasPDH && gs.updatedNano > 0 && now-gs.updatedNano <= int64(10*time.Second)
-	if !th.HasGPULoad && freshPDH && gs.hasDGPUAdapter {
-		th.GPULoad = gs.dgpuLoad
+	freshPDH := gs.HasPDH && gs.UpdatedNano > 0 && now-gs.UpdatedNano <= int64(10*time.Second)
+	if !th.HasGPULoad && freshPDH && gs.HasDGPUAdapter {
+		th.GPULoad = gs.DGPULoad
 		th.HasGPULoad = true
 	}
-	if th.GPUName == "" && gs.dgpuName != "" {
-		th.GPUName = gs.dgpuName
+	if th.GPUName == "" && gs.DGPUName != "" {
+		th.GPUName = gs.DGPUName
 	}
-	if th.GPUMemTotalGB <= 0 && gs.vramTotalGB > 0 {
-		th.GPUMemTotalGB = gs.vramTotalGB
+	if th.GPUMemTotalGB <= 0 && gs.VRAMTotalGB > 0 {
+		th.GPUMemTotalGB = gs.VRAMTotalGB
 		if freshPDH {
-			th.GPUMemUsedGB = gs.vramUsedGB
+			th.GPUMemUsedGB = gs.VRAMUsedGB
 		}
 	}
-	if freshPDH && gs.hasIGPUAdapter {
-		th.IGPULoad = gs.igpuLoad
+	if freshPDH && gs.HasIGPUAdapter {
+		th.IGPULoad = gs.IGPULoad
 		th.HasIGPULoad = true
 	}
-	if th.IGPUName == "" && gs.igpuName != "" {
-		th.IGPUName = gs.igpuName
+	if th.IGPUName == "" && gs.IGPUName != "" {
+		th.IGPUName = gs.IGPUName
 	}
 	return th
 }
@@ -606,7 +606,7 @@ func (m *MonitorModule) pollThermalLoop() {
 		var snap ThermalSnapshot
 
 		gotTemp, gotLoad := nvml.Read(&snap)
-		if !nvml.ready && (!gotTemp || !gotLoad) && smiFails < 3 {
+		if !nvml.IsReady() && (!gotTemp || !gotLoad) && smiFails < 3 {
 			sTemp, sLoad := readNvidiaSMIFallback(&snap)
 			if sTemp {
 				gotTemp = true
@@ -831,7 +831,7 @@ func (m *MonitorModule) pollGPULoop() {
 				continue
 			}
 			reader = newPDHGPUReader()
-			if !reader.ready {
+			if !reader.IsReady() {
 				reader.Close()
 				reader = nil
 				lastInitFail = time.Now()
@@ -852,11 +852,11 @@ func (m *MonitorModule) pollGPULoop() {
 
 		procs, snap, ok := reader.Collect()
 		if ok {
-			snap.updatedNano = time.Now().UnixNano()
+			snap.UpdatedNano = time.Now().UnixNano()
 			m.mu.Lock()
 			m.gpuProcs = procs
 			m.gpuSnap = snap
-			fireReason := m.evalAlertsLocked(snap.updatedNano)
+			fireReason := m.evalAlertsLocked(snap.UpdatedNano)
 			m.mu.Unlock()
 
 			if fireReason != "" && m.OnAlert != nil {
@@ -987,9 +987,9 @@ func (m *MonitorModule) topGroups(limit int, filter string) []ProcessGroup {
 	gmap := m.gpuProcs
 	for i := range cp {
 		if gp, ok := gmap[cp[i].PID]; ok {
-			cp[i].GPUPerc = gp.dgpu
-			cp[i].IGPUPerc = gp.igpu
-			cp[i].VRAMMB = gp.vramMB
+			cp[i].GPUPerc = gp.DGPU
+			cp[i].IGPUPerc = gp.IGPU
+			cp[i].VRAMMB = gp.VRAMMB
 		}
 	}
 	m.mu.RUnlock()
@@ -1240,7 +1240,7 @@ func (m *MonitorModule) buildAnalysisReport() string {
 		sb.WriteString("- Топ процессов:\n")
 		for _, g := range top {
 			line := fmt.Sprintf("  * %s (%d): CPU %.1f%%, RAM %.0f МБ", g.Name, len(g.Items), g.TotalCPUPerc, g.TotalRAMMB)
-			if gs.hasPDH && (g.TotalGPUPerc > 0.05 || g.TotalIGPUPerc > 0.05 || g.TotalVRAMMB > 0.5) {
+			if gs.HasPDH && (g.TotalGPUPerc > 0.05 || g.TotalIGPUPerc > 0.05 || g.TotalVRAMMB > 0.5) {
 				line += fmt.Sprintf(", GPU %.1f%%, iGPU %.1f%%, VRAM %.0f МБ", g.TotalGPUPerc, g.TotalIGPUPerc, g.TotalVRAMMB)
 			}
 			sb.WriteString(line + "\n")
@@ -1814,23 +1814,23 @@ func (m *MonitorModule) formatGroupMetric(g ProcessGroup, gs gpuTotalSnapshot) s
 	case monSortCPU:
 		return fmt.Sprintf("%.1f%%", g.TotalCPUPerc)
 	case monSortGPU:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
-		if !gs.hasDGPUAdapter {
+		if !gs.HasDGPUAdapter {
 			return "—"
 		}
 		return fmt.Sprintf("%.1f%%", g.TotalGPUPerc)
 	case monSortIGPU:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
-		if !gs.hasIGPUAdapter {
+		if !gs.HasIGPUAdapter {
 			return "—"
 		}
 		return fmt.Sprintf("%.1f%%", g.TotalIGPUPerc)
 	case monSortVRAM:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
 		return fmt.Sprintf("%d МБ", int(math.Round(g.TotalVRAMMB)))
@@ -1844,23 +1844,23 @@ func (m *MonitorModule) formatItemMetric(item ProcessInfo, gs gpuTotalSnapshot) 
 	case monSortCPU:
 		return fmt.Sprintf("%.1f%%", item.CPUPerc)
 	case monSortGPU:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
-		if !gs.hasDGPUAdapter {
+		if !gs.HasDGPUAdapter {
 			return "—"
 		}
 		return fmt.Sprintf("%.1f%%", item.GPUPerc)
 	case monSortIGPU:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
-		if !gs.hasIGPUAdapter {
+		if !gs.HasIGPUAdapter {
 			return "—"
 		}
 		return fmt.Sprintf("%.1f%%", item.IGPUPerc)
 	case monSortVRAM:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "..."
 		}
 		return fmt.Sprintf("%.0f МБ", item.VRAMMB)
@@ -1930,7 +1930,7 @@ func (m *MonitorModule) formatGroupSummary(g ProcessGroup, gs gpuTotalSnapshot) 
 		prefix = "[ЗАКР] "
 	}
 	base := fmt.Sprintf("%s%s [%d]: C:%.1f%% R:%.0fМ", prefix, g.Name, len(g.Items), g.TotalCPUPerc, g.TotalRAMMB)
-	if gs.hasPDH {
+	if gs.HasPDH {
 		if g.TotalVRAMMB > 0.5 || g.TotalGPUPerc > 0.05 {
 			base += fmt.Sprintf(" G:%.1f%% V:%.0fМ", g.TotalGPUPerc, g.TotalVRAMMB)
 		}
@@ -2438,10 +2438,10 @@ func (m *MonitorModule) Draw(cx, cy float32, alphaMul float32) {
 	case rl.CheckCollisionPointRec(mouse, vramR):
 		if th.GPUMemTotalGB > 0 {
 			status = fmt.Sprintf("VRAM: %.2f / %.1f ГБ (%.0f%%)", th.GPUMemUsedGB, th.GPUMemTotalGB, vramPerc)
-		} else if !gs.hasPDH {
+		} else if !gs.HasPDH {
 			status = "VRAM: ожидание данных PDH..."
 		} else {
-			status = fmt.Sprintf("VRAM: %.1f ГБ (выделенная)", gs.vramUsedGB)
+			status = fmt.Sprintf("VRAM: %.1f ГБ (выделенная)", gs.VRAMUsedGB)
 		}
 		cSt = ColText
 	case rl.CheckCollisionPointRec(mouse, ramR):
@@ -2561,26 +2561,26 @@ func (m *MonitorModule) defaultStatusLine(th ThermalSnapshot, gs gpuTotalSnapsho
 
 	switch m.sortMode {
 	case monSortIGPU:
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "iGPU: запуск опроса PDH..."
 		}
-		if !gs.hasIGPUAdapter {
+		if !gs.HasIGPUAdapter {
 			return "iGPU: видеочип ЦП не обнаружен"
 		}
-		nm := shortGPUName(gs.igpuName)
+		nm := shortGPUName(gs.IGPUName)
 		if nm == "" {
 			nm = "iGPU"
 		}
-		return fmt.Sprintf("%s: %.0f%%", nm, gs.igpuLoad)
+		return fmt.Sprintf("%s: %.0f%%", nm, gs.IGPULoad)
 
 	case monSortVRAM:
 		if th.GPUMemTotalGB > 0 {
 			return fmt.Sprintf("VRAM: %.1f / %.1f ГБ", th.GPUMemUsedGB, th.GPUMemTotalGB)
 		}
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return "VRAM: запуск опроса PDH..."
 		}
-		return fmt.Sprintf("VRAM: %.1f ГБ (выделенная)", gs.vramUsedGB)
+		return fmt.Sprintf("VRAM: %.1f ГБ (выделенная)", gs.VRAMUsedGB)
 
 	case monSortGPU:
 		nm := shortGPUName(th.GPUName)
@@ -2590,7 +2590,7 @@ func (m *MonitorModule) defaultStatusLine(th ThermalSnapshot, gs gpuTotalSnapsho
 		if th.HasGPULoad && th.HasGPUTemp {
 			return fmt.Sprintf("%s: %.0f%% • %.0f°C", nm, th.GPULoad, math.Round(th.GPUTempC))
 		}
-		if !gs.hasPDH {
+		if !gs.HasPDH {
 			return nm + ": запуск опроса PDH..."
 		}
 	}
@@ -2618,7 +2618,7 @@ func (m *MonitorModule) sortHoverHint(mode int, th ThermalSnapshot, gs gpuTotalS
 		}
 		return "Дискретная видеокарта (GPU %)"
 	case monSortIGPU:
-		if nm := shortGPUName(gs.igpuName); nm != "" {
+		if nm := shortGPUName(gs.IGPUName); nm != "" {
 			return "Видеочип ЦП: " + nm
 		}
 		return "Видеочип в процессоре (iGPU %)"

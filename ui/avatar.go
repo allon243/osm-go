@@ -5,17 +5,23 @@ import (
 	"image/color"
 	"math"
 
+	"osm/media"
+	"osm/storage"
+	"osm/winapi"
+
 	rl "github.com/gen2brain/raylib-go/raylib"
 )
 
 const (
-	dragNone   = 0
-	dragAvatar = 1
-	dragHub    = 2
+	dragNone     = 0
+	dragAvatar   = 1
+	dragHub      = 2
+	dragSettings = 3
 
-	layerAvatar = 0
-	layerHub    = 1
-	layerBoard  = 2
+	layerAvatar   = 0
+	layerHub      = 1
+	layerBoard    = 2
+	layerSettings = 3
 )
 
 type OSMAvatar struct {
@@ -37,17 +43,20 @@ type OSMAvatar struct {
 	dragStartCursor ScreenPoint
 	dragStartTarget rl.Vector2
 
-	wingTex         rl.Texture2D
-	font            rl.Font
-	Chat            *InvasiveChat
-	Hub             *HexagonHub
-	Capture         *ScreenCapture
-	zOrder          []int // Порядок отрисовки от нижнего к верхнему (последний — поверх всех)
-	pendingHubOpen  bool
-	pendingChatOpen bool
-	clickThrough    bool
-	shouldExit      bool
-	life            avatarLifeState
+	wingTex             rl.Texture2D
+	font                rl.Font
+	Chat                *InvasiveChat
+	Hub                 *HexagonHub
+	Settings            *SettingsHub
+	Capture             *ScreenCapture
+	hotkeys             *winapi.GlobalHotkeyManager
+	zOrder              []int // Порядок отрисовки от нижнего к верхнему (последний — поверх всех)
+	pendingHubOpen      bool
+	pendingChatOpen     bool
+	pendingSettingsOpen bool
+	clickThrough        bool
+	shouldExit          bool
+	life                avatarLifeState
 }
 
 func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
@@ -66,6 +75,8 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 	rl.SetTargetFPS(60)
 	rl.SetExitKey(0)
 
+	InitAppTheme()
+
 	font := loadConsolasFont()
 	chat := NewInvasiveChat(font)
 	chat.OnSend = onCommand
@@ -83,7 +94,7 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 		wingTex:     BuildWingTexture(),
 		font:        font,
 		Chat:        chat,
-		zOrder:      []int{layerBoard, layerHub, layerAvatar},
+		zOrder:      []int{layerBoard, layerHub, layerSettings, layerAvatar},
 	}
 	a.initLife()
 
@@ -94,6 +105,54 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 	a.Hub.OnBringBoardToFront = func() {
 		a.bringToFront(layerBoard)
 	}
+
+	a.Settings = NewSettingsHub(font)
+	a.Settings.ScreenW = a.ScreenW
+	a.Settings.ScreenH = a.ScreenH
+	a.Settings.OnFinishedClose = a.onSettingsClosed
+	a.Settings.OnSettingsChanged = a.syncFromAppSettings
+	a.Settings.GetCoreSeed = func() string {
+		return a.Hub.Core.Config.EncodeSeed()
+	}
+	a.Settings.ApplyCoreSeed = func(seed string) error {
+		return a.Hub.Core.ApplySeedExternal(seed)
+	}
+	a.Settings.GetTTSConfig = func() media.TTSConfig {
+		return a.Hub.TTS.CurrentConfig()
+	}
+	a.Settings.ApplyTTSConfig = func(cfg media.TTSConfig) {
+		a.Hub.TTS.ApplyConfig(cfg)
+		if !cfg.Enabled {
+			a.Hub.TTS.Stop()
+		}
+	}
+	a.Settings.TestTTS = func() {
+		if a.Hub.TTS.IsPlayingMessage(-2) {
+			a.Hub.TTS.Stop()
+			return
+		}
+		a.Hub.TTS.SpeakMessage(-2, "Голос ОСМ проверен и готов к работе.")
+	}
+	a.Settings.IsTestingTTS = func() bool {
+		return a.Hub.TTS.IsPlayingMessage(-2)
+	}
+	a.Settings.GetVoiceConfig = func() media.VoiceConfig {
+		return a.Hub.Voice.CurrentConfig()
+	}
+	a.Settings.ApplyVoiceConfig = func(cfg media.VoiceConfig) {
+		a.Hub.Voice.ApplyConfig(cfg)
+	}
+	a.Settings.OnOpenHubCore = func() {
+		a.Hub.ActiveMod = "core"
+		a.pendingHubOpen = true
+		a.Settings.StartClose()
+	}
+
+	a.hotkeys = winapi.NewGlobalHotkeyManager()
+	a.Settings.IsHotkeyFailed = func(actionID string) bool {
+		return a.hotkeys != nil && a.hotkeys.IsFailed(actionID)
+	}
+	a.syncHotkeysFromSettings()
 
 	a.Capture = NewScreenCapture(font)
 	a.Hub.Board.OnRequestCapture = func() {
@@ -167,13 +226,20 @@ func (a *OSMAvatar) bringToFront(layer int) {
 	switch layer {
 	case layerAvatar:
 		a.Hub.SetFocused(false)
+		a.Settings.SetFocused(false)
 		a.Hub.Board.Unfocus()
 	case layerHub:
 		a.Chat.Focused = false
+		a.Settings.SetFocused(false)
+		a.Hub.Board.Unfocus()
+	case layerSettings:
+		a.Chat.Focused = false
+		a.Hub.SetFocused(false)
 		a.Hub.Board.Unfocus()
 	case layerBoard:
 		a.Chat.Focused = false
 		a.Hub.SetFocused(false)
+		a.Settings.SetFocused(false)
 	}
 }
 
@@ -195,6 +261,8 @@ func (a *OSMAvatar) layerContains(layer int, mx, my, eyeX, eyeY float32, chatRec
 		return false
 	case layerHub:
 		return a.Hub.IsVisible() && a.Hub.ContainsPoint(mx, my)
+	case layerSettings:
+		return a.Settings.IsVisible() && a.Settings.ContainsPoint(mx, my)
 	case layerBoard:
 		return a.Hub.Board.Open && a.Hub.Board.ContainsPoint(mx, my, a.ScreenW, a.ScreenH)
 	}
@@ -202,6 +270,11 @@ func (a *OSMAvatar) layerContains(layer int, mx, my, eyeX, eyeY float32, chatRec
 }
 
 func (a *OSMAvatar) onHubClosed() {
+	if a.pendingSettingsOpen {
+		a.pendingSettingsOpen = false
+		a.openSettingsSmart()
+		return
+	}
 	if a.pendingChatOpen {
 		a.pendingChatOpen = false
 		a.Chat.RotatePlaceholder()
@@ -210,11 +283,89 @@ func (a *OSMAvatar) onHubClosed() {
 	}
 }
 
+func (a *OSMAvatar) onSettingsClosed() {
+	if a.pendingHubOpen {
+		a.pendingHubOpen = false
+		a.openHubSmart()
+		return
+	}
+	if a.pendingChatOpen {
+		a.pendingChatOpen = false
+		a.Chat.RotatePlaceholder()
+		a.beamState = 1
+		a.bringToFront(layerAvatar)
+	}
+}
+
+func (a *OSMAvatar) OpenSettings() {
+	a.Wake()
+	a.pendingChatOpen = false
+	a.pendingHubOpen = false
+	if a.Settings.IsVisible() {
+		a.bringToFront(layerSettings)
+		return
+	}
+	if a.Hub.IsVisible() {
+		a.pendingSettingsOpen = true
+		a.Hub.StartClose()
+		return
+	}
+	if a.beamState != 0 {
+		a.pendingSettingsOpen = true
+		if a.Chat.Expanded {
+			a.Chat.Expanded = false
+		}
+		switch a.beamState {
+		case 1, 2:
+			a.beamState = 5
+		case 3:
+			a.beamState = 4
+		}
+		return
+	}
+	a.openSettingsSmart()
+}
+
+func (a *OSMAvatar) ToggleSettings() {
+	if a.Settings.IsVisible() {
+		a.pendingHubOpen = false
+		a.pendingChatOpen = false
+		a.Settings.StartClose()
+		return
+	}
+	a.OpenSettings()
+}
+
+func (a *OSMAvatar) openSettingsSmart() {
+	if a.Settings.IsVisible() {
+		return
+	}
+	if cfg := CurrentAppSettings(); cfg.SettingsHexR >= 165 && cfg.SettingsHexR <= 340 {
+		a.Settings.MainR = cfg.SettingsHexR
+	} else {
+		baseR := a.Hub.MainR
+		if baseR < 245 {
+			baseR = 245
+		}
+		a.Settings.MainR = clampValFloat(baseR, 165, 340)
+	}
+	a.Settings.PlaceNearAvatar(a.CenterX-18, a.CenterYBase+5, 82)
+	a.Settings.StartOpen(a.Settings.Side, a.Settings.CenterX, a.Settings.CenterY)
+	a.bringToFront(layerSettings)
+}
+
 func (a *OSMAvatar) requestHubToggle() {
 	a.pendingChatOpen = false
+	a.pendingSettingsOpen = false
 
 	if a.Hub.IsVisible() {
 		a.Hub.StartClose()
+		return
+	}
+
+	if a.Settings.IsVisible() {
+		a.pendingHubOpen = true
+		a.Settings.StartClose()
 		return
 	}
 
@@ -247,10 +398,149 @@ func (a *OSMAvatar) openHubSmart() {
 }
 
 func (a *OSMAvatar) Close() {
+	if a.hotkeys != nil {
+		a.hotkeys.Close()
+	}
 	a.Hub.Close()
 	rl.UnloadTexture(a.wingTex)
 	rl.UnloadFont(a.font)
 	rl.CloseWindow()
+}
+
+func (a *OSMAvatar) syncHotkeysFromSettings() {
+	if a.hotkeys == nil {
+		return
+	}
+	cfg := CurrentAppSettings().Hotkeys
+	if !cfg.Enabled {
+		a.hotkeys.Apply(nil)
+		return
+	}
+	var binds []winapi.HotkeyBinding
+	for _, id := range storage.HotkeyActionOrder {
+		combo := cfg.BindFor(id)
+		if combo == "" || combo == storage.HotkeyDisabled {
+			continue
+		}
+		binds = append(binds, winapi.HotkeyBinding{
+			Action:   id,
+			Combo:    combo,
+			HoldMode: id == "push_to_talk" && cfg.Presets.VoiceHoldMode,
+		})
+	}
+	a.hotkeys.Apply(binds)
+}
+
+func (a *OSMAvatar) ToggleQuickChat(expandHistory bool) {
+	a.Wake()
+	a.pendingHubOpen = false
+	a.pendingSettingsOpen = false
+	if a.Hub.IsVisible() {
+		a.pendingChatOpen = true
+		a.Hub.StartClose()
+		return
+	}
+	if a.Settings.IsVisible() {
+		a.pendingChatOpen = true
+		a.Settings.StartClose()
+		return
+	}
+	if a.beamState == 0 {
+		a.Chat.RotatePlaceholder()
+		a.Chat.Expanded = expandHistory
+		a.beamState = 1
+		a.bringToFront(layerAvatar)
+		winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+	} else if a.beamState == 3 {
+		if a.Chat.Expanded {
+			a.Chat.Expanded = false
+		}
+		a.beamState = 4
+	}
+}
+
+func (a *OSMAvatar) handleHotkeyScreenshot(action int, imgPath string, w, h int) {
+	a.Hub.Sensor.ApplyHotkeyScreenshot(action, imgPath, w, h)
+	a.Hub.MRI.PulseLobe(LobePerception, 0.95)
+	if action == 2 {
+		if !a.Hub.IsVisible() {
+			a.openHubSmart()
+		} else {
+			a.bringToFront(layerHub)
+		}
+		winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+	}
+}
+
+func (a *OSMAvatar) processGlobalHotkeys() {
+	if a.hotkeys == nil || a.life.shuttingDown {
+		return
+	}
+	a.hotkeys.SetPaused(a.Settings.IsCapturingHotkey())
+	presets := CurrentAppSettings().Hotkeys.Presets
+
+	for _, ev := range a.hotkeys.Poll() {
+		switch ev.Action {
+		case "quick_chat":
+			a.ToggleQuickChat(presets.QuickChatExpand)
+
+		case "toggle_hub":
+			a.Wake()
+			a.requestHubToggle()
+			winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+
+		case "screenshot_area":
+			a.Wake()
+			a.Capture.StartWithInstant(a.ScreenW, a.ScreenH, presets.ShotAreaInstant, func(imgPath string, w, h int) {
+				a.handleHotkeyScreenshot(presets.ShotAreaAction, imgPath, w, h)
+			})
+
+		case "screenshot_full":
+			a.Wake()
+			a.Capture.StartFullScreen(a.ScreenW, a.ScreenH, func(imgPath string, w, h int) {
+				a.handleHotkeyScreenshot(presets.ShotFullAction, imgPath, w, h)
+			})
+
+		case "toggle_record":
+			a.Wake()
+			a.Hub.Sensor.ToggleRecordWithPreset(presets)
+
+		case "push_to_talk":
+			if presets.VoiceHoldMode {
+				if !ev.Released {
+					a.Wake()
+					a.Hub.StartVoicePTT()
+				} else {
+					a.Hub.StopVoicePTT()
+					if presets.VoiceOpenChat && !a.Hub.IsVisible() && a.beamState == 0 {
+						a.ToggleQuickChat(true)
+					}
+				}
+			} else if !ev.Released {
+				a.Wake()
+				wasRec := a.Hub.Voice.Recording
+				a.Hub.ToggleVoice()
+				if wasRec && presets.VoiceOpenChat && !a.Hub.IsVisible() && a.beamState == 0 {
+					a.ToggleQuickChat(true)
+				}
+			}
+
+		case "toggle_board":
+			a.Wake()
+			a.Hub.Board.ToggleOpen(a.ScreenW, a.ScreenH)
+			if a.Hub.Board.Open {
+				a.bringToFront(layerBoard)
+				winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+			}
+
+		case "open_settings":
+			a.ToggleSettings()
+			winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+
+		case "toggle_sleep":
+			a.SetPower(!a.life.poweredOn)
+		}
+	}
 }
 
 func (a *OSMAvatar) Run() {
@@ -266,7 +556,7 @@ func (a *OSMAvatar) RequestExit() {
 
 func (a *OSMAvatar) updateClickThrough(eyeX, eyeY float32, chatRect rl.Rectangle) {
 	if a.Capture.Active || a.dragMode != dragNone || a.Chat.IsInteracting() || a.Hub.IsInteracting() ||
-		a.Hub.Board.IsInteracting() || a.Hub.Board.IsEditing() {
+		a.Settings.IsInteracting() || a.Hub.Board.IsInteracting() || a.Hub.Board.IsEditing() {
 		if a.clickThrough {
 			a.clickThrough = false
 			SetWindowClickThrough(rl.GetWindowHandle(), false)
@@ -302,6 +592,10 @@ func (a *OSMAvatar) updateClickThrough(eyeX, eyeY float32, chatRect rl.Rectangle
 		overUI = true
 	}
 
+	if !overUI && a.Settings.ContainsPoint(mx, my) {
+		overUI = true
+	}
+
 	if !overUI && a.Hub.Board.ContainsPoint(mx, my, a.ScreenW, a.ScreenH) {
 		overUI = true
 	}
@@ -328,6 +622,7 @@ func (a *OSMAvatar) currentChatRect(eyeX float32) rl.Rectangle {
 func (a *OSMAvatar) update(dt float32) {
 	if !a.life.shuttingDown {
 		a.Hub.TickBackground(dt)
+		a.processGlobalHotkeys()
 	}
 
 	step := dt * 30.0
@@ -353,6 +648,9 @@ func (a *OSMAvatar) update(dt float32) {
 		if a.Hub.IsVisible() {
 			a.Hub.Update(dt, true)
 		}
+		if a.Settings.IsVisible() {
+			a.Settings.Update(dt, true)
+		}
 		if !a.clickThrough {
 			a.clickThrough = true
 			SetWindowClickThrough(rl.GetWindowHandle(), true)
@@ -370,6 +668,7 @@ func (a *OSMAvatar) update(dt float32) {
 	if !rl.IsWindowFocused() {
 		a.Chat.Focused = false
 		a.Hub.SetFocused(false)
+		a.Settings.SetFocused(false)
 		a.Hub.Board.Unfocus()
 	}
 
@@ -387,12 +686,15 @@ func (a *OSMAvatar) update(dt float32) {
 		if a.Hub.IsVisible() {
 			a.Hub.Update(dt, true)
 		}
+		if a.Settings.IsVisible() {
+			a.Settings.Update(dt, true)
+		}
 		a.stepWindowDrag()
 		return
 	}
 
 	// 3. При любом новом клике мыши поднимаем наверх тот слой, в который реально попали
-	anyInteracting := a.Chat.IsInteracting() || a.Hub.IsInteracting() || a.Hub.Board.IsInteracting()
+	anyInteracting := a.Chat.IsInteracting() || a.Hub.IsInteracting() || a.Settings.IsInteracting() || a.Hub.Board.IsInteracting()
 	anyPress := rl.IsMouseButtonPressed(rl.MouseButtonLeft) ||
 		rl.IsMouseButtonPressed(rl.MouseButtonRight) ||
 		rl.IsMouseButtonPressed(rl.MouseButtonMiddle)
@@ -442,6 +744,20 @@ func (a *OSMAvatar) update(dt float32) {
 				}
 			}
 
+		case layerSettings:
+			if a.Settings.IsVisible() {
+				setConsumed := a.Settings.Update(dt, blocked)
+				if !blocked && !setConsumed && hit && rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
+					a.dragMode = dragSettings
+					a.dragStartCursor = GetGlobalCursorPos()
+					a.dragStartTarget = rl.NewVector2(a.Settings.CenterX, a.Settings.CenterY)
+					setConsumed = true
+				}
+				if setConsumed {
+					consumed = true
+				}
+			}
+
 		case layerAvatar:
 			if !blocked {
 				if a.handleIndicatorInput(mouse, a.CenterX, a.CenterYBase+hoverY) {
@@ -476,9 +792,13 @@ func (a *OSMAvatar) update(dt float32) {
 							break
 						}
 						a.pendingHubOpen = false
+						a.pendingSettingsOpen = false
 						if a.Hub.IsVisible() {
 							a.pendingChatOpen = true
 							a.Hub.StartClose()
+						} else if a.Settings.IsVisible() {
+							a.pendingChatOpen = true
+							a.Settings.StartClose()
 						} else if a.beamState == 0 {
 							a.Chat.RotatePlaceholder()
 							a.beamState = 1
@@ -505,6 +825,12 @@ func (a *OSMAvatar) update(dt float32) {
 					a.requestHubToggle()
 					consumed = true
 				}
+
+				if !consumed && rl.IsMouseButtonPressed(rl.MouseButtonMiddle) && distToEye <= 35 {
+					a.Wake()
+					a.ToggleSettings()
+					consumed = true
+				}
 			}
 		}
 
@@ -515,7 +841,7 @@ func (a *OSMAvatar) update(dt float32) {
 }
 
 func (a *OSMAvatar) stepChatBeam(step float32) {
-	if a.Hub.IsVisible() {
+	if a.Hub.IsVisible() || a.Settings.IsVisible() {
 		return
 	}
 	dt := step / 30.0
@@ -549,6 +875,11 @@ func (a *OSMAvatar) stepChatBeam(step float32) {
 			a.beamState = 0
 			a.Chat.Focused = false
 			a.chatBeam.Reset()
+			if a.pendingSettingsOpen {
+				a.pendingSettingsOpen = false
+				a.openSettingsSmart()
+				return
+			}
 			if a.pendingHubOpen {
 				a.pendingHubOpen = false
 				a.openHubSmart()
@@ -574,7 +905,7 @@ func (a *OSMAvatar) drawChatBeam(eyeX, eyeY float32, chatRect rl.Rectangle) {
 	}
 	edgeA := rl.NewVector2(targetCX-targetHW, targetY)
 	edgeB := rl.NewVector2(targetCX+targetHW, targetY)
-	a.chatBeam.Draw(rl.NewVector2(eyeX, eyeY), edgeA, edgeB, ColBorder, clamp01f(a.beamAlpha/205.0), true)
+	a.chatBeam.Draw(rl.NewVector2(eyeX, eyeY), edgeA, edgeB, activeBeamColor(), clamp01f(a.beamAlpha/205.0), true)
 }
 
 func (a *OSMAvatar) stepWindowDrag() {
@@ -597,22 +928,28 @@ func (a *OSMAvatar) stepWindowDrag() {
 		const pad = 12.0
 		a.Hub.CenterX = clampHubAxis(a.dragStartTarget.X+dx, reachX+pad, a.ScreenW-reachX-pad)
 		a.Hub.CenterY = clampHubAxis(a.dragStartTarget.Y+dy, reachY+pad, a.ScreenH-reachY-pad)
+	} else if a.dragMode == dragSettings {
+		reachX, reachY, _ := a.Settings.ClusterExtents()
+		const pad = 12.0
+		a.Settings.CenterX = clampHubAxis(a.dragStartTarget.X+dx, reachX+pad, a.ScreenW-reachX-pad)
+		a.Settings.CenterY = clampHubAxis(a.dragStartTarget.Y+dy, reachY+pad, a.ScreenH-reachY-pad)
 	}
 }
 
 func (a *OSMAvatar) drawAvatarLayer(centerX, centerY, eyeX, eyeY float32) {
 	chatRect := a.currentChatRect(eyeX)
-	if !a.Hub.IsVisible() && (a.beamState == 1 || a.beamState == 2 || a.beamState == 4 || a.beamState == 5) {
+	if !a.Hub.IsVisible() && !a.Settings.IsVisible() && (a.beamState == 1 || a.beamState == 2 || a.beamState == 4 || a.beamState == 5) {
 		a.drawChatBeam(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY, chatRect)
 	}
 
-	wingTint := color.RGBA{255, 255, 255, uint8(255 * a.avatarFadeAlpha())}
+	wt := activeWingTintColor()
+	wingTint := color.RGBA{wt.R, wt.G, wt.B, uint8(255 * a.avatarFadeAlpha())}
 	rl.DrawTextureV(a.wingTex, rl.NewVector2(centerX-wingOriginX, centerY-wingOriginY), wingTint)
 
 	a.drawAvatarEye(eyeX, eyeY)
 	a.drawAvatarIndicators(centerX, centerY)
 
-	if !a.Hub.IsVisible() && a.beamState != 0 {
+	if !a.Hub.IsVisible() && !a.Settings.IsVisible() && a.beamState != 0 {
 		a.Chat.HoloOrigin = rl.NewVector2(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY)
 		a.Chat.hasHoloOrigin = true
 		a.Chat.Draw(chatRect)
@@ -653,6 +990,11 @@ func (a *OSMAvatar) draw() {
 			if a.Hub.IsVisible() {
 				a.Hub.DrawBeam(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY)
 				a.Hub.DrawBody()
+			}
+		case layerSettings:
+			if a.Settings.IsVisible() {
+				a.Settings.DrawBeam(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY)
+				a.Settings.DrawBody()
 			}
 		case layerAvatar:
 			a.drawAvatarLayer(centerX, centerY, eyeX, eyeY)

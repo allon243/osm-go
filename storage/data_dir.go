@@ -1,4 +1,4 @@
-package ui
+package storage
 
 import (
 	"encoding/json"
@@ -26,6 +26,7 @@ var (
 )
 
 var osmPathFolders = map[string]string{
+	"settings.json":      "config",
 	"avatar_config.json": "config",
 	"core_config.json":   "config",
 	"tts_config.json":    "config",
@@ -44,7 +45,7 @@ var osmPathFolders = map[string]string{
 	"video_thumbs":       "cache",
 }
 
-func defaultOSMDataRoot() string {
+func DefaultOSMDataRoot() string {
 	appData := os.Getenv("APPDATA")
 	if appData == "" {
 		appData, _ = os.UserConfigDir()
@@ -53,7 +54,7 @@ func defaultOSMDataRoot() string {
 }
 
 func storagePointerFile() string {
-	return filepath.Join(defaultOSMDataRoot(), "storage_paths.json")
+	return filepath.Join(DefaultOSMDataRoot(), "storage_paths.json")
 }
 
 func ensureStoragePathsLoaded() {
@@ -83,7 +84,7 @@ func ensureStoragePathsLoaded() {
 
 	dataRoot := osmStorageCfg.DataRoot
 	if dataRoot == "" {
-		dataRoot = defaultOSMDataRoot()
+		dataRoot = DefaultOSMDataRoot()
 	}
 	mediaRoot := osmStorageCfg.MediaDir
 	if mediaRoot == "" {
@@ -112,7 +113,7 @@ func OSMDataRoot() string {
 	if custom != "" {
 		return custom
 	}
-	return defaultOSMDataRoot()
+	return DefaultOSMDataRoot()
 }
 
 func OSMMediaRoot() string {
@@ -131,6 +132,38 @@ func HasCustomMediaDir() bool {
 	osmStorageMu.RLock()
 	defer osmStorageMu.RUnlock()
 	return osmStorageCfg.MediaDir != ""
+}
+
+func HasCustomDataRoot() bool {
+	ensureStoragePathsLoaded()
+	osmStorageMu.RLock()
+	defer osmStorageMu.RUnlock()
+	return osmStorageCfg.DataRoot != ""
+}
+
+// ClearVideoThumbsCache удаляет временные миниатюры видео из cache/video_thumbs.
+func ClearVideoThumbsCache() (removed int, freedBytes int64, err error) {
+	dir := ResolveOSMDataPath("video_thumbs")
+	entries, readErr := os.ReadDir(dir)
+	if os.IsNotExist(readErr) {
+		return 0, 0, nil
+	}
+	if readErr != nil {
+		return 0, 0, readErr
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		if info, infoErr := e.Info(); infoErr == nil {
+			freedBytes += info.Size()
+		}
+		if rmErr := os.Remove(full); rmErr == nil {
+			removed++
+		}
+	}
+	return removed, freedBytes, nil
 }
 
 func SetOSMMediaDir(dir string) error {
@@ -165,7 +198,7 @@ func SetOSMDataRoot(dir string) error {
 	return err
 }
 
-func resolveOSMDataPath(filename string) string {
+func ResolveOSMDataPath(filename string) string {
 	folder := osmPathFolders[strings.ToLower(filepath.Base(strings.TrimSpace(filename)))]
 	switch folder {
 	case "media":
@@ -320,36 +353,64 @@ func copyOSMDirectory(source, target string) error {
 	return nil
 }
 
-func resolveMigratedOSMPath(path string) string {
+func ResolveMigratedOSMPath(path string) string {
 	if path == "" {
 		return path
 	}
 	dataRoot := OSMDataRoot()
 	mediaRoot := OSMMediaRoot()
-	clean := filepath.Clean(path)
+	clean := strings.ToLower(filepath.Clean(path))
+	roots := []string{dataRoot, DefaultOSMDataRoot()}
 	for name, folder := range osmPathFolders {
 		if folder != "media" && folder != "cache" {
 			continue
-		}
-		oldDir := filepath.Join(dataRoot, name)
-		rel, err := filepath.Rel(oldDir, clean)
-		if err != nil || rel == "." || rel == ".." ||
-			strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-			continue
-		}
-		if _, err := os.Stat(clean); err == nil {
-			return path
 		}
 		newRoot := filepath.Join(dataRoot, folder)
 		if folder == "media" {
 			newRoot = mediaRoot
 		}
-		newPath := filepath.Join(newRoot, name, rel)
-		if _, err := os.Stat(newPath); err == nil {
-			return newPath
+		for _, oldRoot := range roots {
+			oldDir := filepath.Join(oldRoot, name)
+			rel, err := filepath.Rel(strings.ToLower(filepath.Clean(oldDir)), clean)
+			if err != nil || rel == "." || rel == ".." ||
+				strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+				continue
+			}
+			if _, err := os.Stat(path); err == nil {
+				return path
+			}
+			newPath := filepath.Join(newRoot, name, rel)
+			if _, err := os.Stat(newPath); err == nil {
+				return newPath
+			}
 		}
 	}
 	return path
+}
+
+func IsManagedOSMFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	clean := strings.ToLower(filepath.Clean(path))
+	roots := []string{OSMMediaRoot(), OSMDataRoot(), DefaultOSMDataRoot()}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		for sub, folder := range osmPathFolders {
+			if folder != "media" {
+				continue
+			}
+			for _, base := range []string{root, filepath.Join(root, "media")} {
+				dir := strings.ToLower(filepath.Clean(filepath.Join(base, sub)))
+				if strings.HasPrefix(clean, dir+string(os.PathSeparator)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func OpenFolderInExplorer(dir string) error {

@@ -1,4 +1,4 @@
-package ui
+package media
 
 import (
 	"fmt"
@@ -105,19 +105,13 @@ func StartLoopbackStreamer() (*LoopbackStreamer, error) {
 		}
 		defer acc.Release()
 
-		if err := ac.Start(); err != nil {
-			initCh <- initRes{err: fmt.Errorf("IAudioClient.Start: %w", err)}
-			return
-		}
-		defer ac.Stop()
-
 		rate := int(wfx.NSamplesPerSec)
 		ch := int(wfx.NChannels)
 		blockAlign := int(wfx.NBlockAlign)
 
 		initCh <- initRes{rate: rate, ch: ch, fmt: ffFmt}
 
-		// Ждём подключения FFmpeg
+		// Ждём подключения FFmpeg и только после этого запускаем захват WASAPI
 		connCh := make(chan net.Conn, 1)
 		go func() {
 			c, err := ln.Accept()
@@ -131,26 +125,55 @@ func StartLoopbackStreamer() (*LoopbackStreamer, error) {
 		case conn = <-connCh:
 		case <-ls.stopCh:
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			return
 		}
 		defer conn.Close()
 
-		// 10 мс тишины на случай, когда в системе ничего не играет
-		silenceFrames := rate / 100
-		if silenceFrames < 1 {
-			silenceFrames = 480
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
 		}
-		silenceBuf := make([]byte, silenceFrames*blockAlign)
+
+		if err := ac.Start(); err != nil {
+			return
+		}
+		defer ac.Stop()
+
+		streamStart := time.Now()
+		var totalFramesSent int64
+		maxGapFrames := int64(rate) / 25 // 40 мс допуска до автовыравнивания
+
+		zeroBuf := make([]byte, (rate/20)*blockAlign)
+		writeSilence := func(frames int64) error {
+			if frames <= 0 {
+				return nil
+			}
+			if frames > int64(rate)*2 {
+				frames = int64(rate) * 2
+			}
+			needBytes := int(frames) * blockAlign
+			if len(zeroBuf) < needBytes {
+				zeroBuf = make([]byte, needBytes)
+			}
+			if _, err := conn.Write(zeroBuf[:needBytes]); err != nil {
+				return err
+			}
+			totalFramesSent += frames
+			return nil
+		}
+
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 
+		var pending []byte
 		for {
 			select {
 			case <-ls.stopCh:
 				return
 			case <-ticker.C:
-				wroteAny := false
+				pending = pending[:0]
+				var gotFrames int64
+
 				for {
 					var packetLen uint32
 					if err := acc.GetNextPacketSize(&packetLen); err != nil || packetLen == 0 {
@@ -165,31 +188,52 @@ func StartLoopbackStreamer() (*LoopbackStreamer, error) {
 					}
 
 					byteCount := int(numFrames) * blockAlign
-					var chunk []byte
 					if byteCount > 0 {
+						prevLen := len(pending)
 						if flags&wca.AUDCLNT_BUFFERFLAGS_SILENT != 0 || data == nil {
-							chunk = make([]byte, byteCount)
+							if cap(pending) < prevLen+byteCount {
+								next := make([]byte, prevLen+byteCount)
+								copy(next, pending)
+								pending = next
+							} else {
+								pending = pending[:prevLen+byteCount]
+								clear(pending[prevLen:])
+							}
 						} else {
 							raw := unsafe.Slice(data, byteCount)
-							chunk = make([]byte, byteCount)
-							copy(chunk, raw)
+							pending = append(pending, raw...)
 						}
+						gotFrames += int64(numFrames)
 					}
 					_ = acc.ReleaseBuffer(numFrames)
-
-					if len(chunk) > 0 {
-						if _, err := conn.Write(chunk); err != nil {
-							return
-						}
-						wroteAny = true
-					}
 				}
 
-				if !wroteAny {
-					if _, err := conn.Write(silenceBuf); err != nil {
+				elapsed := time.Since(streamStart)
+				sec := int64(elapsed / time.Second)
+				nsec := int64(elapsed % time.Second)
+				targetFrames := sec*int64(rate) + (nsec*int64(rate))/int64(time.Second)
+
+				if gotFrames == 0 {
+					// В системе тишина — шлём ровно столько сэмплов, сколько прошло по реальным часам
+					if deficit := targetFrames - totalFramesSent; deficit > 0 {
+						if err := writeSilence(deficit); err != nil {
+							return
+						}
+					}
+					continue
+				}
+
+				// Если после паузы или разрыва накопилось отставание > 40 мс — добираем тишиной
+				if gap := targetFrames - totalFramesSent - gotFrames; gap > maxGapFrames {
+					if err := writeSilence(gap); err != nil {
 						return
 					}
 				}
+
+				if _, err := conn.Write(pending); err != nil {
+					return
+				}
+				totalFramesSent += gotFrames
 			}
 		}
 	}()

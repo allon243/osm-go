@@ -1,4 +1,4 @@
-package ui
+package winapi
 
 import (
 	"fmt"
@@ -10,23 +10,23 @@ import (
 	"github.com/go-ole/go-ole"
 )
 
-type gpuProcStat struct {
-	dgpu   float64
-	igpu   float64
-	vramMB float64
+type GPUProcStat struct {
+	DGPU   float64
+	IGPU   float64
+	VRAMMB float64
 }
 
-type gpuTotalSnapshot struct {
-	hasPDH         bool
-	hasDGPUAdapter bool
-	hasIGPUAdapter bool
-	dgpuName       string
-	igpuName       string
-	dgpuLoad       float64
-	igpuLoad       float64
-	vramUsedGB     float64
-	vramTotalGB    float64
-	updatedNano    int64
+type GPUTotalSnapshot struct {
+	HasPDH         bool
+	HasDGPUAdapter bool
+	HasIGPUAdapter bool
+	DGPUName       string
+	IGPUName       string
+	DGPULoad       float64
+	IGPULoad       float64
+	VRAMUsedGB     float64
+	VRAMTotalGB    float64
+	UpdatedNano    int64
 }
 
 // --- DXGI: классификация адаптеров dGPU / iGPU по LUID ---
@@ -67,12 +67,12 @@ var (
 )
 
 type adapterRegistry struct {
-	dgpuLUIDs   map[string]bool
-	igpuLUIDs   map[string]bool
-	dgpuName    string
-	igpuName    string
-	dgpuVRAMGB  float64
-	igpuVRAMGB  float64
+	dgpuLUIDs  map[string]bool
+	igpuLUIDs  map[string]bool
+	dgpuName   string
+	igpuName   string
+	dgpuVRAMGB float64
+	igpuVRAMGB float64
 }
 
 func makeLUIDKey(high int32, low uint32) string {
@@ -192,7 +192,7 @@ type pdhFmtCounterValueDoubleItemW struct {
 	doubleValue float64
 }
 
-type pdhGPUReader struct {
+type PDHGPUReader struct {
 	adapters   adapterRegistry
 	hQuery     uintptr
 	hEngine    uintptr
@@ -201,8 +201,8 @@ type pdhGPUReader struct {
 	hasBase    bool
 }
 
-func newPDHGPUReader() *pdhGPUReader {
-	r := &pdhGPUReader{
+func NewPDHGPUReader() *PDHGPUReader {
+	r := &PDHGPUReader{
 		adapters: enumDXGIAdapters(),
 	}
 	if pdhDLL.Load() != nil ||
@@ -250,7 +250,7 @@ func newPDHGPUReader() *pdhGPUReader {
 	return r
 }
 
-func (r *pdhGPUReader) Close() {
+func (r *PDHGPUReader) Close() {
 	if r == nil {
 		return
 	}
@@ -265,7 +265,7 @@ func (r *pdhGPUReader) Close() {
 }
 
 // CollectBaseline снимает первый базовый отсчёт (требуется для счётчика загрузки GPU).
-func (r *pdhGPUReader) CollectBaseline() bool {
+func (r *PDHGPUReader) CollectBaseline() bool {
 	if r == nil || !r.ready || r.hQuery == 0 {
 		return false
 	}
@@ -277,16 +277,20 @@ func (r *pdhGPUReader) CollectBaseline() bool {
 	return true
 }
 
-func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool) {
-	snap := gpuTotalSnapshot{
-		hasDGPUAdapter: len(r.adapters.dgpuLUIDs) > 0,
-		hasIGPUAdapter: len(r.adapters.igpuLUIDs) > 0,
-		dgpuName:       r.adapters.dgpuName,
-		igpuName:       r.adapters.igpuName,
-		vramTotalGB:    r.adapters.dgpuVRAMGB,
+func (r *PDHGPUReader) IsReady() bool {
+	return r != nil && r.ready
+}
+
+func (r *PDHGPUReader) Collect() (map[int32]GPUProcStat, GPUTotalSnapshot, bool) {
+	snap := GPUTotalSnapshot{
+		HasDGPUAdapter: len(r.adapters.dgpuLUIDs) > 0,
+		HasIGPUAdapter: len(r.adapters.igpuLUIDs) > 0,
+		DGPUName:       r.adapters.dgpuName,
+		IGPUName:       r.adapters.igpuName,
+		VRAMTotalGB:    r.adapters.dgpuVRAMGB,
 	}
-	if !snap.hasDGPUAdapter && r.adapters.igpuVRAMGB > 0 {
-		snap.vramTotalGB = r.adapters.igpuVRAMGB
+	if !snap.HasDGPUAdapter && r.adapters.igpuVRAMGB > 0 {
+		snap.VRAMTotalGB = r.adapters.igpuVRAMGB
 	}
 
 	if r == nil || !r.ready || r.hQuery == 0 {
@@ -299,7 +303,7 @@ func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool)
 	}
 	r.hasBase = true
 
-	procs := make(map[int32]gpuProcStat)
+	procs := make(map[int32]GPUProcStat)
 
 	// 1. Загрузка движков dGPU и iGPU (как в Диспетчере задач: сумма по engtype, максимум среди типов)
 	if r.hEngine != 0 {
@@ -345,12 +349,12 @@ func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool)
 				}
 				st := procs[k.pid]
 				if r.adapters.dgpuLUIDs[k.luid] {
-					if sum > st.dgpu {
-						st.dgpu = sum
+					if sum > st.DGPU {
+						st.DGPU = sum
 					}
 				} else if r.adapters.igpuLUIDs[k.luid] {
-					if sum > st.igpu {
-						st.igpu = sum
+					if sum > st.IGPU {
+						st.IGPU = sum
 					}
 				}
 				procs[k.pid] = st
@@ -361,12 +365,12 @@ func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool)
 					sum = 100
 				}
 				if r.adapters.dgpuLUIDs[k.luid] {
-					if sum > snap.dgpuLoad {
-						snap.dgpuLoad = sum
+					if sum > snap.DGPULoad {
+						snap.DGPULoad = sum
 					}
 				} else if r.adapters.igpuLUIDs[k.luid] {
-					if sum > snap.igpuLoad {
-						snap.igpuLoad = sum
+					if sum > snap.IGPULoad {
+						snap.IGPULoad = sum
 					}
 				}
 			}
@@ -391,7 +395,7 @@ func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool)
 				if !ok {
 					continue
 				}
-				if snap.hasDGPUAdapter {
+				if snap.HasDGPUAdapter {
 					if !r.adapters.dgpuLUIDs[luid] {
 						continue
 					}
@@ -400,15 +404,15 @@ func (r *pdhGPUReader) Collect() (map[int32]gpuProcStat, gpuTotalSnapshot, bool)
 				}
 				vmb := it.doubleValue / mb
 				st := procs[pid]
-				st.vramMB += vmb
+				st.VRAMMB += vmb
 				procs[pid] = st
 				totalVRAMMB += vmb
 			}
-			snap.vramUsedGB = totalVRAMMB / 1024.0
+			snap.VRAMUsedGB = totalVRAMMB / 1024.0
 		}
 	}
 
-	snap.hasPDH = true
+	snap.HasPDH = true
 	return procs, snap, true
 }
 

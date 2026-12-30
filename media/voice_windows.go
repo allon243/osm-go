@@ -1,4 +1,4 @@
-package ui
+package media
 
 import (
 	"encoding/json"
@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"osm/storage"
 )
 
 var (
@@ -116,16 +118,26 @@ func normalizeAudioExt(ext string) string {
 	}
 }
 
-func isVoiceAudioFile(att ChatAttachment) bool {
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(att.Path), "."))
+func IsVoiceAudioFile(path, fallbackExt string) bool {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 	if ext == "" {
-		ext = strings.ToLower(strings.TrimPrefix(att.Ext, "."))
+		ext = strings.ToLower(strings.TrimPrefix(fallbackExt, "."))
 	}
 	switch ext {
 	case "ogg", "opus", "wav", "mp3", "m4a", "flac", "aac", "wma":
 		return true
 	}
 	return false
+}
+
+func clamp01f(v float32) float32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 // --- Корешок настроек голоса (для будущего окна настроек) ---
@@ -167,7 +179,7 @@ func (cfg *VoiceConfig) Normalize() {
 	}
 }
 
-func VoiceFormatOptions() []string  { return []string{"ogg", "mp3", "m4a", "flac", "aac", "wma"} }
+func VoiceFormatOptions() []string  { return []string{"ogg", "mp3", "m4a", "flac", "wma"} }
 func VoiceBitrateOptions() []int    { return []int{16, 24, 32, 48, 64, 96, 128} }
 func VoiceSampleRateOptions() []int { return []int{16000, 22050, 44100, 48000} }
 
@@ -187,7 +199,7 @@ type VoiceRecorder struct {
 }
 
 func (v *VoiceRecorder) configPath() string {
-	return resolveOSMDataPath("voice_config.json")
+	return storage.ResolveOSMDataPath("voice_config.json")
 }
 
 func (v *VoiceRecorder) ensureConfigLoaded() {
@@ -259,7 +271,7 @@ func (v *VoiceRecorder) Start() error {
 		return err
 	}
 
-	dir := resolveOSMDataPath("voice_msgs")
+	dir := storage.ResolveOSMDataPath("voice_msgs")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}

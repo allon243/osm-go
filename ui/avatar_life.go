@@ -1,12 +1,9 @@
 package ui
 
 import (
-	"encoding/json"
 	"image/color"
 	"math"
 	"math/rand"
-	"os"
-	"path/filepath"
 	"strings"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
@@ -141,17 +138,13 @@ type avatarLifeState struct {
 	beamSrcInit    bool
 }
 
-func avatarConfigPath() string {
-	return resolveOSMDataPath("avatar_config.json")
-}
-
 func loadAvatarConfig() AvatarConfig {
-	cfg := DefaultAvatarConfig()
-	if raw, err := os.ReadFile(avatarConfigPath()); err == nil {
-		var loaded AvatarConfig
-		if json.Unmarshal(raw, &loaded) == nil {
-			cfg = loaded
-		}
+	app := CurrentAppSettings()
+	cfg := AvatarConfig{
+		OverlayMode:     app.Avatar.OverlayMode,
+		StartSleeping:   app.Avatar.StartSleeping,
+		AutoSleepSec:    app.Avatar.AutoSleepSec,
+		TooltipDelaySec: app.Avatar.TooltipDelaySec,
 	}
 	cfg.Normalize()
 	return cfg
@@ -159,11 +152,18 @@ func loadAvatarConfig() AvatarConfig {
 
 func saveAvatarConfig(cfg AvatarConfig) {
 	cfg.Normalize()
-	path := avatarConfigPath()
-	_ = os.MkdirAll(filepath.Dir(path), 0755)
-	if raw, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-		_ = os.WriteFile(path, raw, 0644)
-	}
+	app := CurrentAppSettings()
+	app.Avatar.OverlayMode = cfg.OverlayMode
+	app.Avatar.StartSleeping = cfg.StartSleeping
+	app.Avatar.AutoSleepSec = cfg.AutoSleepSec
+	app.Avatar.TooltipDelaySec = cfg.TooltipDelaySec
+	_ = SaveAndApplyAppSettings(app)
+}
+
+func (a *OSMAvatar) syncFromAppSettings() {
+	a.life.cfg = loadAvatarConfig()
+	a.syncWindowOverlayLayer()
+	a.syncHotkeysFromSettings()
 }
 
 func (a *OSMAvatar) CurrentAvatarConfig() AvatarConfig {
@@ -217,6 +217,7 @@ func (a *OSMAvatar) startShutdown() {
 	a.dragMode = dragNone
 	a.pendingHubOpen = false
 	a.pendingChatOpen = false
+	a.pendingSettingsOpen = false
 	a.dismissTooltips()
 	a.life.hoveredInd = avatarIndNone
 	a.life.hoveredEye = false
@@ -269,9 +270,13 @@ func (a *OSMAvatar) SetPower(on bool) {
 	// При выключении аккуратно сворачиваем активные окна ОСМ
 	a.pendingHubOpen = false
 	a.pendingChatOpen = false
+	a.pendingSettingsOpen = false
 	a.Hub.TTS.Stop()
 	if a.Hub.IsVisible() {
 		a.Hub.StartClose()
+	}
+	if a.Settings.IsVisible() {
+		a.Settings.StartClose()
 	}
 	if a.beamState != 0 {
 		a.Chat.Expanded = false
@@ -334,7 +339,7 @@ func (a *OSMAvatar) syncWindowOverlayLayer() {
 	case a.life.cfg.OverlayMode == OverlayModeSmart:
 		if a.life.fullscreenBlock {
 			wantLayer = WinLayerBehind
-		} else if (a.Hub.IsVisible() || a.Hub.Board.Open) && !rl.IsWindowFocused() {
+		} else if (a.Hub.IsVisible() || a.Settings.IsVisible() || a.Hub.Board.Open) && !rl.IsWindowFocused() {
 			wantLayer = WinLayerNormal
 		} else {
 			wantLayer = WinLayerTopmost
@@ -389,6 +394,10 @@ func (a *OSMAvatar) isPointCoveredAboveAvatar(x, y float32) bool {
 		switch layer {
 		case layerHub:
 			if a.Hub.IsVisible() && a.Hub.ContainsPoint(x, y) {
+				return true
+			}
+		case layerSettings:
+			if a.Settings.IsVisible() && a.Settings.ContainsPoint(x, y) {
 				return true
 			}
 		case layerBoard:
@@ -496,7 +505,7 @@ func (a *OSMAvatar) updateLife(dt, eyeX, eyeY float32) {
 	// 3. Автоуход в спящий режим при долгом бездействии
 	busy := a.Chat.IsThinking() || speaking ||
 		a.Hub.Voice.Recording || a.Hub.Sensor.Recorder.IsRecording() || a.Hub.Sensor.IsCountingDown() ||
-		a.Hub.IsVisible() || a.Hub.Board.Open || a.beamState != 0 || a.Capture.Active || a.dragMode != dragNone
+		a.Hub.IsVisible() || a.Settings.IsVisible() || a.Hub.Board.Open || a.beamState != 0 || a.Capture.Active || a.dragMode != dragNone
 
 	if busy {
 		l.osmIdleSec = 0
@@ -527,7 +536,7 @@ func (a *OSMAvatar) updateLife(dt, eyeX, eyeY float32) {
 
 	// 5. Наведение на индикаторы и глаз + задержка удержания перед показом подсказки
 	centerY := eyeY - 10
-	uiOverlayOpen := a.Hub.IsVisible() || a.beamState != 0
+	uiOverlayOpen := a.Hub.IsVisible() || a.Settings.IsVisible() || a.beamState != 0
 	if l.shuttingDown || a.isPointCoveredAboveAvatar(localX, localY) {
 		l.hoveredInd = avatarIndNone
 		l.hoveredEye = false
@@ -661,6 +670,13 @@ func (a *OSMAvatar) updateLife(dt, eyeX, eyeY float32) {
 		targetX = float32(math.Cos(ang) * 7.5)
 		targetY = float32(math.Sin(ang) * 7.5)
 
+	case a.Settings.IsVisible():
+		dx := float64(a.Settings.CenterX - eyeX)
+		dy := float64(a.Settings.CenterY - eyeY)
+		ang := math.Atan2(dy, dx)
+		targetX = float32(math.Cos(ang) * 7.5)
+		targetY = float32(math.Sin(ang) * 7.5)
+
 	case a.beamState != 0:
 		if a.chatOpensUpward() {
 			targetX, targetY = 0, -8
@@ -704,7 +720,7 @@ func (a *OSMAvatar) updateLife(dt, eyeX, eyeY float32) {
 	// 8. Завершение выключения после анимации сна
 	if l.shuttingDown {
 		l.shutdownTimer += dt
-		sleepDone := l.eyePower <= 0.01 && !a.Hub.IsVisible() && a.beamState == 0 && l.tipAnim <= 0.02
+		sleepDone := l.eyePower <= 0.01 && !a.Hub.IsVisible() && !a.Settings.IsVisible() && a.beamState == 0 && l.tipAnim <= 0.02
 		if sleepDone {
 			l.shutdownFade -= dt * 3.4
 			if l.shutdownFade <= 0 {
@@ -828,18 +844,22 @@ func (a *OSMAvatar) drawAvatarEye(eyeX, eyeY float32) {
 
 	rl.DrawCircleV(rl.NewVector2(eyeX, eyeY), 18, color.RGBA{15, 23, 42, uint8(255 * fade)})
 
+	ringBase := activeEyeRingColor()
+	innerBase := activeEyeInnerColor()
+	outerBase := activeEyeOuterColor()
+
 	ringCol := color.RGBA{
-		R: uint8(30 + float32(int(ColBorder.R)-30)*pEase),
-		G: uint8(41 + float32(int(ColBorder.G)-41)*pEase),
-		B: uint8(59 + float32(int(ColBorder.B)-59)*pEase),
+		R: uint8(30 + float32(int(ringBase.R)-30)*pEase),
+		G: uint8(41 + float32(int(ringBase.G)-41)*pEase),
+		B: uint8(59 + float32(int(ringBase.B)-59)*pEase),
 		A: uint8(255 * fade),
 	}
 	if l.speechSmooth > 0.03 && p > 0.5 {
 		boost := l.speechSmooth
 		ringCol = color.RGBA{
-			R: uint8(clampValFloat(float32(ringCol.R)+boost*115, 0, 255)),
-			G: uint8(clampValFloat(float32(ringCol.G)+boost*70, 0, 255)),
-			B: 255,
+			R: uint8(clampValFloat(float32(ringCol.R)+boost*95, 0, 255)),
+			G: uint8(clampValFloat(float32(ringCol.G)+boost*95, 0, 255)),
+			B: uint8(clampValFloat(float32(ringCol.B)+boost*95, 0, 255)),
 			A: uint8(255 * fade),
 		}
 	}
@@ -856,14 +876,14 @@ func (a *OSMAvatar) drawAvatarEye(eyeX, eyeY float32) {
 		rl.DrawCircleV(
 			rl.NewVector2(eyeX, eyeY),
 			16.2,
-			color.RGBA{56, 189, 248, uint8(52 * speech * fade)},
+			color.RGBA{innerBase.R, innerBase.G, innerBase.B, uint8(52 * speech * fade)},
 		)
 		rl.DrawRing(
 			rl.NewVector2(eyeX, eyeY),
 			15.2,
 			16.8,
 			0, 360, 40,
-			color.RGBA{125, 211, 252, uint8(145 * speech * fade)},
+			color.RGBA{innerBase.R, innerBase.G, innerBase.B, uint8(145 * speech * fade)},
 		)
 	}
 
@@ -873,12 +893,12 @@ func (a *OSMAvatar) drawAvatarEye(eyeX, eyeY float32) {
 	pupilR := 5.0 + 3.0*pEase
 	alpha := uint8(255 * pEase * pEase * fade)
 	innerCol := color.RGBA{
-		R: uint8(clampValFloat(56+speech*130, 0, 255)),
-		G: uint8(clampValFloat(189+speech*55, 0, 255)),
-		B: 255,
+		R: uint8(clampValFloat(float32(innerBase.R)+speech*95, 0, 255)),
+		G: uint8(clampValFloat(float32(innerBase.G)+speech*95, 0, 255)),
+		B: uint8(clampValFloat(float32(innerBase.B)+speech*95, 0, 255)),
 		A: alpha,
 	}
-	outerCol := color.RGBA{2, 132, 199, alpha}
+	outerCol := color.RGBA{outerBase.R, outerBase.G, outerBase.B, alpha}
 	rl.DrawCircleGradient(rl.NewVector2(pupilX, pupilY), pupilR, innerCol, outerCol)
 
 	if speech > 0.03 {
@@ -1009,7 +1029,7 @@ func (a *OSMAvatar) drawAvatarIndicators(centerX, centerY float32) {
 	glows := [3]float32{greenGlow, actGlow, pwrGlow}
 	radii := [3]float32{3.2, 3.4, 4.2}
 
-		fade := a.avatarFadeAlpha()
+	fade := a.avatarFadeAlpha()
 	for i := 0; i < 3; i++ {
 		pt := pts[i]
 		r := radii[i]
@@ -1031,7 +1051,6 @@ func (a *OSMAvatar) drawAvatarIndicators(centerX, centerY float32) {
 		ledCol.A = uint8(float32(ledCol.A) * fade)
 		rl.DrawCircleV(pt, r, ledCol)
 	}
-
 
 	if a.life.tipAnim > 0.01 {
 		switch a.life.tipShownKind {
@@ -1120,6 +1139,7 @@ func (a *OSMAvatar) drawEyeHoloCard(centerX, centerY float32) {
 	rows := []holoTipRow{
 		{text: lmbText, dotCol: colBrightCyan, hot: true},
 		{text: rmbText, dotCol: ColBorder, hot: false},
+		{text: "СКМ: окно настроек ОСМ", dotCol: colBrightCyan, hot: false},
 		{text: "Крыло: перетащить аватар", dotCol: color.RGBA{148, 163, 184, 240}, hot: false},
 	}
 

@@ -1,4 +1,4 @@
-package ui
+package media
 
 /*
 #include <windows.h>
@@ -75,8 +75,10 @@ static int sherpaSynthToWav(const SherpaOnnxOfflineTts* tts, const char* text, f
 import "C"
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -86,8 +88,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-	"encoding/binary"
-	"math"
+
+	"osm/storage"
 )
 
 var (
@@ -131,9 +133,10 @@ func ttsMCIQuery(cmd string, wantReply bool) (string, error) {
 // --- Корешок настроек озвучки ---
 
 type TTSConfig struct {
-	Enabled     bool    `json:"enabled"`      // Вкл/выкл озвучку
-	Model       string  `json:"model"`        // Имя папки модели в bin/sherpa/models/
-	LengthScale float32 `json:"length_scale"` // Скорость: 1.0 норма, 0.85 быстрее, 1.15 медленнее
+	Enabled     bool    `json:"enabled"`          // Вкл/выкл озвучку
+	Model       string  `json:"model"`            // Имя папки модели в bin/sherpa/models/
+	LengthScale float32 `json:"length_scale"`     // Скорость: 1.0 норма, 0.85 быстрее, 1.15 медленнее
+	Volume      float32 `json:"volume,omitempty"` // Громкость: 0.05..1.0 (1.0 = 100%)
 }
 
 func DefaultTTSConfig() TTSConfig {
@@ -141,6 +144,7 @@ func DefaultTTSConfig() TTSConfig {
 		Enabled:     true,
 		Model:       "vits-piper-ru_RU-irina-medium",
 		LengthScale: 1.0,
+		Volume:      1.0,
 	}
 }
 
@@ -150,6 +154,9 @@ func (c *TTSConfig) Normalize() {
 	}
 	if c.LengthScale < 0.5 || c.LengthScale > 2.0 {
 		c.LengthScale = 1.0
+	}
+	if c.Volume <= 0.01 || c.Volume > 1.0 {
+		c.Volume = 1.0
 	}
 }
 
@@ -277,7 +284,7 @@ func (t *TTSPlayer) execMCIWithReply(cmd string, wantReply bool) (string, error)
 }
 
 func (t *TTSPlayer) configPath() string {
-	return resolveOSMDataPath("tts_config.json")
+	return storage.ResolveOSMDataPath("tts_config.json")
 }
 
 func (t *TTSPlayer) ensureConfigLoaded() {
@@ -520,6 +527,10 @@ func (t *TTSPlayer) speakInternal(msgIdx int, text string, force bool) {
 			return
 		}
 
+		if cfg.Volume > 0 && cfg.Volume < 0.995 {
+			scaleWavFileVolume(tmpWav, cfg.Volume)
+		}
+
 		t.mu.Lock()
 		if t.genID != myID {
 			t.mu.Unlock()
@@ -551,7 +562,7 @@ func (t *TTSPlayer) speakInternal(msgIdx int, text string, force bool) {
 			}
 		}
 		t.mu.Unlock()
-		
+
 		t.mu.Lock()
 		if t.genID == myID {
 			t.synthesizing = false
@@ -713,4 +724,49 @@ func computeWavEnvelope(path string, binsPerSec int) ([]float32, float64) {
 		levels[i] = float32(math.Sqrt(float64(n)))
 	}
 	return levels, durSec
+}
+
+func scaleWavFileVolume(path string, vol float32) {
+	if vol >= 0.995 {
+		return
+	}
+	if vol < 0.05 {
+		vol = 0.05
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 44 || string(raw[0:4]) != "RIFF" {
+		return
+	}
+	offset := 12
+	modified := false
+	for offset+8 <= len(raw) {
+		id := string(raw[offset : offset+4])
+		sz := int(binary.LittleEndian.Uint32(raw[offset+4 : offset+8]))
+		dataStart := offset + 8
+		dataEnd := dataStart + sz
+		if dataEnd > len(raw) {
+			dataEnd = len(raw)
+		}
+		if id == "data" {
+			for i := dataStart; i+1 < dataEnd; i += 2 {
+				s := int16(binary.LittleEndian.Uint16(raw[i : i+2]))
+				scaled := float32(s) * vol
+				if scaled > 32767 {
+					scaled = 32767
+				} else if scaled < -32768 {
+					scaled = -32768
+				}
+				binary.LittleEndian.PutUint16(raw[i:i+2], uint16(int16(scaled)))
+			}
+			modified = true
+			break
+		}
+		offset = dataStart + sz
+		if sz%2 == 1 {
+			offset++
+		}
+	}
+	if modified {
+		_ = os.WriteFile(path, raw, 0644)
+	}
 }

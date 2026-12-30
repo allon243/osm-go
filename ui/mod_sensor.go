@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"osm/storage"
+
 	rl "github.com/gen2brain/raylib-go/raylib"
 )
 
@@ -406,6 +408,73 @@ func (m *SensorModule) beginRecordingOrCountdown() {
 	}
 }
 
+// ToggleRecordWithPreset запускает/останавливает запись по хоткею с заранее заданными параметрами.
+func (m *SensorModule) ToggleRecordWithPreset(p storage.HotkeyPresets) {
+	rec := m.Recorder
+	if rec.IsRecording() {
+		outPath, err := rec.Stop()
+		if err != nil {
+			m.setStatus("Ошибка стопа: "+err.Error(), 3.0)
+			return
+		}
+		if outPath != "" {
+			if info, err := os.Stat(outPath); err == nil {
+				m.pushGenericFileClip(outPath, info.Size())
+			}
+			m.setStatus("Сохранено: "+filepath.Base(outPath), 3.0)
+			if m.OnActivity != nil {
+				m.OnActivity(0.9)
+			}
+		}
+		return
+	}
+	if m.IsCountingDown() {
+		m.CancelCountdown()
+		return
+	}
+
+	if p.RecFPS >= 1 && p.RecFPS <= 240 {
+		rec.Config.FPS = p.RecFPS
+	}
+	rec.Config.OutW = p.RecOutW
+	rec.Config.OutH = p.RecOutH
+	m.setRecAudioModeIndex(p.RecAudioMode)
+	rec.Config.DelayEnabled = p.RecDelayEnabled
+	rec.Config.DelaySec = p.RecDelaySec
+	if !p.RecUseLastArea {
+		rec.Config.Region = RecordRegion{}
+		rec.Config.WindowTitle = ""
+		rec.Config.WindowHWND = 0
+	}
+	m.recFPSEditor.SetText("")
+	m.recResEditor.SetText("")
+	m.recDelayEditor.SetText(fmt.Sprintf("%d", rec.Config.DelaySec))
+
+	m.beginRecordingOrCountdown()
+}
+
+// ApplyHotkeyScreenshot применяет выбранное в преднастройке хоткея действие к готовому снимку.
+func (m *SensorModule) ApplyHotkeyScreenshot(action int, imgPath string, w, h int) {
+	queueToChat := action == 2
+	m.loadPreviewFromPath(imgPath, w, h, queueToChat, true, "Хоткей")
+
+	switch action {
+	case 1: // Сенсор + Буфер обмена
+		if err := CopyFileToClipboard(imgPath); err == nil {
+			m.lastClipSeq = GetClipboardSeqWin()
+			m.setStatus("Скриншот скопирован (Ctrl+V)", 2.2)
+		}
+	case 2: // Сразу в чат
+		if m.OnOpenChatWithShot != nil {
+			m.OnOpenChatWithShot()
+		}
+	case 3: // На Доску
+		if len(m.Clips) > 0 {
+			m.sendClipToBoard(m.Clips[0])
+		}
+	}
+}
+
 func (m *SensorModule) HasShot() bool {
 	return m.ShotPath != "" && m.shotTex.ID != 0
 }
@@ -668,31 +737,6 @@ func (m *SensorModule) ClearScreenshot() {
 	m.setStatus("Превью очищено", 1.8)
 }
 
-func isManagedOSMFile(path string) bool {
-	if path == "" {
-		return false
-	}
-	clean := strings.ToLower(filepath.Clean(path))
-	roots := []string{OSMMediaRoot(), OSMDataRoot(), defaultOSMDataRoot()}
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		for sub, folder := range osmPathFolders {
-			if folder != "media" {
-				continue
-			}
-			for _, base := range []string{root, filepath.Join(root, "media")} {
-				dir := strings.ToLower(filepath.Clean(filepath.Join(base, sub)))
-				if strings.HasPrefix(clean, dir+string(os.PathSeparator)) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 const (
 	previewFontSize = float32(9.0)
 	previewLineH    = float32(11.5)
@@ -848,7 +892,13 @@ func shredEntryInfo(entry ClipEntry) (targetPath string, willRecycle bool, name 
 	if targetPath == "" {
 		targetPath = entry.ImagePath
 	}
-	willRecycle = targetPath != ""
+	if targetPath != "" {
+		if CurrentAppSettings().Shredder.RecycleAllFiles {
+			willRecycle = true
+		} else {
+			willRecycle = storage.IsManagedOSMFile(targetPath)
+		}
+	}
 	switch {
 	case entry.FilePath != "":
 		name = filepath.Base(entry.FilePath)
@@ -1497,19 +1547,6 @@ func (m *SensorModule) scanScreenshotFolders(initial bool) {
 	}
 }
 
-func probeImageSize(path string) (int, int) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0
-	}
-	defer f.Close()
-	cfg, _, err := image.DecodeConfig(f)
-	if err != nil {
-		return 0, 0
-	}
-	return cfg.Width, cfg.Height
-}
-
 func (m *SensorModule) adjustSelectionOnPrepend(removedIdx int) {
 	if m.selectedClipIdx < 0 {
 		return
@@ -2095,14 +2132,16 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 
 				m.rowMenu.Close()
 				now := rl.GetTime()
-				if m.lastClickIdx == i && now-m.lastClickAt <= 0.35 {
+				if m.lastClickIdx == i && now-m.lastClickAt <= 0.50 {
 					m.openClip(i)
 					m.lastClickIdx = -1
 				} else {
 					m.cancelShred(true)
-					m.selectClip(i)
+					if m.selectedClipIdx != i {
+						m.selectClip(i)
+					}
 					m.lastClickIdx = i
-					m.lastClickAt = now
+					m.lastClickAt = rl.GetTime()
 				}
 				return true
 			}
@@ -2658,7 +2697,15 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 	// 5. История буфера (текст, скриншоты, файлы)
 	vp := m.listViewportRect(cx, cy)
 	hoveredHint := ""
-	if showRecycleBtn && rl.CheckCollisionPointRec(mouse, m.recycleBinBtnRect(cx, cy)) {
+	if rl.CheckCollisionPointRec(mouse, m.areaBtnRect(cx, cy)) {
+		hoveredHint = "Скриншот области экрана"
+	} else if rl.CheckCollisionPointRec(mouse, m.fullBtnRect(cx, cy)) {
+		hoveredHint = "Скриншот всего экрана"
+	} else if rl.CheckCollisionPointRec(mouse, m.recBtnRect(cx, cy)) {
+		hoveredHint = "Запись экрана и звука"
+	} else if rl.CheckCollisionPointRec(mouse, m.fileBtnRect(cx, cy)) {
+		hoveredHint = "Выбрать файл с диска"
+	} else if showRecycleBtn && rl.CheckCollisionPointRec(mouse, m.recycleBinBtnRect(cx, cy)) {
 		hoveredHint = "Открыть в Корзине: " + filepath.Base(m.shredDeletedPath)
 	} else if rl.CheckCollisionPointRec(mouse, openDirR) {
 		if HasCustomMediaDir() {
@@ -2672,6 +2719,14 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 		} else {
 			hoveredHint = "Выберите файл, чтобы открыть его в Проводнике"
 		}
+	} else if rl.CheckCollisionPointRec(mouse, m.clipToggleBtnRect(cx, cy)) {
+		if m.WatchClipboard {
+			hoveredHint = "Автозахват буфера: ВКЛ"
+		} else {
+			hoveredHint = "Автозахват буфера: ВЫКЛ"
+		}
+	} else if rl.CheckCollisionPointRec(mouse, m.clipClearBtnRect(cx, cy)) {
+		hoveredHint = "Очистить список (файлы целы)"
 	}
 
 	uiBeginScissor(int32(vp.X)-1, int32(vp.Y)-1, int32(vp.Width)+2, int32(vp.Height)+2)
