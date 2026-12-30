@@ -1362,6 +1362,9 @@ func (h *HexagonHub) Update(dt float32, blocked bool) (consumedClick bool) {
 		if h.ActiveMod == "core" && h.Core.HandleEscape() {
 			return true
 		}
+		if h.ActiveMod == "sens" && h.Sensor.HandleEscape() {
+			return true
+		}
 		if h.hasHubSelection() {
 			h.clearHubSelection()
 			return true

@@ -48,6 +48,25 @@ type ClipEntry struct {
 	FileSize  int64
 }
 
+const (
+	shredGridCols = 14
+	shredGridRows = 6
+)
+
+var (
+	colShredAmber       = color.RGBA{245, 158, 11, 255}
+	colShredAmberBright = color.RGBA{252, 211, 77, 255}
+)
+
+type shredParticle struct {
+	x, y    float32
+	vx, vy  float32
+	w, h    float32
+	life    float32
+	maxLife float32
+	col     color.RGBA
+}
+
 type SensorModule struct {
 	Font rl.Font
 
@@ -63,8 +82,8 @@ type SensorModule struct {
 	MaxAttachments int
 
 	// Асинхронный выбор файлов через Windows-диалог
-	pickedCh   chan []string
-	dialogBusy int32
+	pickedCh      chan []string
+	dialogBusy    int32
 	pickedDirCh   chan string
 	dirDialogBusy int32
 
@@ -82,8 +101,9 @@ type SensorModule struct {
 	seenFiles    map[string]bool
 	dirInitDone  bool
 
-	statusText  string
-	statusUntil float64
+	statusText   string
+	statusUntil  float64
+	statusDanger bool
 
 	OnRequestAreaCapture  func()
 	OnRequestFullCapture  func()
@@ -95,10 +115,10 @@ type SensorModule struct {
 	OnRequestRecordRegion func()
 	OnRequestRecordWindow func()
 	OnSendFileToBoard     func(path string)
-	HasFileOnBoard func(path string) bool
-	HasTextOnBoard func(text string) bool
+	HasFileOnBoard        func(path string) bool
+	HasTextOnBoard        func(text string) bool
 	OnPlayAudio           func(path string)
-	OnFileDeleted func(path string)
+	OnFileDeleted         func(path string)
 
 	ActiveTab        string // "" = СЕНСОР, "record" = ЗАПИСЬ
 	Recorder         *ScreenRecorder
@@ -110,11 +130,11 @@ type SensorModule struct {
 	recDelayFocused  bool
 	recCountdownEnd  float64
 	recWinPickerOpen bool
-	recWinWarnOpen  bool
-	recWinWarnShown bool
+	recWinWarnOpen   bool
+	recWinWarnShown  bool
 
-	recWinList       []WindowInfo
-	recWinScroll     ListScrollbar
+	recWinList         []WindowInfo
+	recWinScroll       ListScrollbar
 	recWinRefreshAccum float32
 
 	recAudioDragging bool
@@ -127,9 +147,26 @@ type SensorModule struct {
 	lastClickIdx    int
 	lastClickAt     float64
 
-	shredDragging bool
-	shredProgress float32 // 0.0 (сверху) .. 1.0 (в шредере)
-	shredEatAnim  float32 // >0 во время анимации поглощения и вибрации
+	shredDragging        bool
+	shredProgress        float32 // 0.0 (сверху) .. 1.0 (у щели)
+	shredHoverTime       float32 // Задержка перед раскрытием вверх
+	shredWantExpand      bool
+	shredExpand          float32 // 0.0 (свёрнут) .. 1.0 (раскрыт вверх)
+	shredActive          bool    // Идёт резка (можно отменить)
+	shredAnim            float32 // 0.0 .. 1.0
+	shredStartDocOff     float32 // Смещение листа при отпускании (бесшовный подхват)
+	shredCancelAnim      float32 // Отскок листа при отмене
+	shredEntry           ClipEntry
+	shredParticles       []shredParticle
+	shredSpawnAccum      float32
+	shredRng             uint32
+	shredGridOrder       []int   // Перемешанный порядок красных квадратов на превью
+	shredGridProg        float32 // 0..1 заполнение превью и строки буфера
+	shredGridReversing   bool    // Обратное схлопывание квадратов при отмене
+	shredDeletedScreen   bool    // Экран «ФАЙЛ УДАЛЁН» до выбора другого файла
+	shredDeletedFade     float32
+	shredDeletedRecycled bool
+	shredDeletedPath     string
 
 	previewLines  []string
 	previewScroll ListScrollbar
@@ -265,6 +302,22 @@ func (m *SensorModule) Unfocus() {
 	m.recDelayFocused = false
 	m.recAudioDragging = false
 	m.shredDragging = false
+	m.shredHoverTime = 0
+	m.shredWantExpand = false
+	m.cancelShred(true)
+}
+
+func (m *SensorModule) HandleEscape() bool {
+	if m.shredActive {
+		m.cancelShred(true)
+		return true
+	}
+	if m.shredDragging {
+		m.shredDragging = false
+		m.shredProgress = 0
+		return true
+	}
+	return false
 }
 
 func (m *SensorModule) IsInteracting() bool {
@@ -351,7 +404,6 @@ func (m *SensorModule) beginRecordingOrCountdown() {
 	}
 }
 
-
 func (m *SensorModule) HasShot() bool {
 	return m.ShotPath != "" && m.shotTex.ID != 0
 }
@@ -371,6 +423,13 @@ func (m *SensorModule) PreviewTexture() rl.Texture2D {
 func (m *SensorModule) setStatus(msg string, sec float64) {
 	m.statusText = msg
 	m.statusUntil = rl.GetTime() + sec
+	m.statusDanger = false
+}
+
+func (m *SensorModule) setDangerStatus(msg string, sec float64) {
+	m.statusText = msg
+	m.statusUntil = rl.GetTime() + sec
+	m.statusDanger = true
 }
 
 // OpenFilePicker открывает окно выбора файлов Windows в отдельной горутине, не замораживая оверлей
@@ -566,6 +625,11 @@ func (m *SensorModule) loadPreviewFromPath(imgPath string, w, h int, queueAttach
 	m.previewLines = nil
 	m.previewScroll.Offset = 0
 	m.previewScroll.Dragging = false
+	m.shredDeletedScreen = false
+	m.shredDeletedRecycled = false
+	m.shredDeletedPath = ""
+	m.shredGridReversing = false
+	m.shredGridProg = 0
 	m.shotTex = tex
 	m.ShotPath = imgPath
 	m.ShotW = w
@@ -691,6 +755,9 @@ func (m *SensorModule) selectClip(idx int) {
 	m.previewLines = nil
 	m.previewScroll.Offset = 0
 	m.previewScroll.Dragging = false
+	m.shredDeletedScreen = false
+	m.shredGridReversing = false
+	m.shredGridProg = 0
 	entry := m.Clips[idx]
 
 	switch {
@@ -748,20 +815,257 @@ func (m *SensorModule) openClip(idx int) {
 	}
 }
 
-func (m *SensorModule) shredSelectedClip() {
-	if m.selectedClipIdx < 0 || m.selectedClipIdx >= len(m.Clips) {
-		return
+func (m *SensorModule) shredRand01() float32 {
+	if m.shredRng == 0 {
+		m.shredRng = uint32(time.Now().UnixNano()) | 1
 	}
-	entry := m.Clips[m.selectedClipIdx]
-	targetPath := entry.FilePath
+	m.shredRng = m.shredRng*1664525 + 1013904223
+	return float32((m.shredRng>>8)&0xFFFF) / 65535.0
+}
+
+func (m *SensorModule) selectedFilePath() string {
+	if m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips) {
+		c := m.Clips[m.selectedClipIdx]
+		if c.FilePath != "" {
+			return c.FilePath
+		}
+		if c.ImagePath != "" {
+			return c.ImagePath
+		}
+		return ""
+	}
+	return m.ShotPath
+}
+
+func shredEntryInfo(entry ClipEntry) (targetPath string, willRecycle bool, name string) {
+	targetPath = entry.FilePath
 	if targetPath == "" {
 		targetPath = entry.ImagePath
 	}
+	willRecycle = targetPath != ""
+	switch {
+	case entry.FilePath != "":
+		name = filepath.Base(entry.FilePath)
+	case entry.ImagePath != "":
+		name = filepath.Base(entry.ImagePath)
+	default:
+		name = "запись буфера"
+	}
+	return
+}
 
-	m.Clips = append(m.Clips[:m.selectedClipIdx], m.Clips[m.selectedClipIdx+1:]...)
-	m.saveClips()
-	m.selectedClipIdx = -1
-	m.ClearScreenshot()
+func sameClipEntry(a, b ClipEntry) bool {
+	if a.FilePath != "" || b.FilePath != "" {
+		return strings.EqualFold(a.FilePath, b.FilePath)
+	}
+	if a.ImagePath != "" || b.ImagePath != "" {
+		return strings.EqualFold(a.ImagePath, b.ImagePath)
+	}
+	return a.Time == b.Time && a.Text == b.Text
+}
+
+func (m *SensorModule) initShredGridOrder() {
+	total := shredGridCols * shredGridRows
+	if len(m.shredGridOrder) != total {
+		m.shredGridOrder = make([]int, total)
+	}
+	for i := 0; i < total; i++ {
+		m.shredGridOrder[i] = i
+	}
+	for i := total - 1; i > 0; i-- {
+		j := int(m.shredRand01() * float32(i+1))
+		if j > i {
+			j = i
+		}
+		m.shredGridOrder[i], m.shredGridOrder[j] = m.shredGridOrder[j], m.shredGridOrder[i]
+	}
+}
+
+func (m *SensorModule) startShredSelected(docOffFromSlot float32) {
+	if m.selectedClipIdx < 0 || m.selectedClipIdx >= len(m.Clips) {
+		return
+	}
+	m.shredEntry = m.Clips[m.selectedClipIdx]
+	m.shredActive = true
+	m.shredAnim = 0
+	m.shredStartDocOff = docOffFromSlot
+	m.shredCancelAnim = 0
+	m.shredSpawnAccum = 0
+	m.shredGridProg = 0
+	m.shredGridReversing = false
+	m.shredDeletedScreen = false
+	m.initShredGridOrder()
+
+	_, willRecycle, _ := shredEntryInfo(m.shredEntry)
+	if willRecycle {
+		m.setDangerStatus("УДАЛЕНИЕ В КОРЗИНУ... (клик — отмена)", 2.2)
+	} else {
+		m.setDangerStatus("УДАЛЕНИЕ ИЗ СПИСКА... (клик — отмена)", 2.2)
+	}
+}
+
+func (m *SensorModule) cancelShred(notify bool) {
+	if !m.shredActive {
+		return
+	}
+	m.shredActive = false
+	m.shredAnim = 0
+	m.shredProgress = 0
+	m.shredCancelAnim = 1.0
+	if m.shredGridProg > 0.01 {
+		m.shredGridReversing = true
+	}
+	if notify {
+		m.setStatus("Удаление отменено", 2.0)
+	}
+}
+
+func (m *SensorModule) spawnShredParticles(count int) {
+	bluePalette := [3]color.RGBA{
+		{125, 211, 252, 255},
+		colBrightCyan,
+		ColBorder,
+	}
+	for i := 0; i < count; i++ {
+		isSpark := m.shredRand01() < 0.30
+		w := 1.4 + m.shredRand01()*1.1
+		h := 3.0 + m.shredRand01()*2.5
+		if isSpark {
+			w = 1.6
+			h = 1.6
+		}
+		maxLife := 0.30 + m.shredRand01()*0.25
+		cIdx := int(m.shredRand01() * 3)
+		if cIdx > 2 {
+			cIdx = 2
+		}
+		m.shredParticles = append(m.shredParticles, shredParticle{
+			x:       37.0 + (m.shredRand01()*2.0-1.0)*13.0,
+			y:       -12.5 + m.shredRand01()*1.5, // Смещение относительно низа шредера (r.Y + r.Height)
+			vx:      (m.shredRand01()*2.0 - 1.0) * 16.0,
+			vy:      16.0 + m.shredRand01()*18.0,
+			w:       w,
+			h:       h,
+			life:    maxLife,
+			maxLife: maxLife,
+			col:     bluePalette[cIdx],
+		})
+	}
+}
+
+func (m *SensorModule) stepShredder(dt float32) {
+	if dt > 0.05 {
+		dt = 0.05
+	}
+
+	// Плавное раскрытие/сворачивание области шредера вверх
+	targetExp := float32(0)
+	if m.shredActive || m.shredDragging || m.shredWantExpand {
+		targetExp = 1.0
+	}
+	expK := dt * 11.0
+	if expK > 1 {
+		expK = 1
+	}
+	m.shredExpand += (targetExp - m.shredExpand) * expK
+	if math.Abs(float64(targetExp-m.shredExpand)) < 0.005 {
+		m.shredExpand = targetExp
+	}
+
+	if m.shredCancelAnim > 0 {
+		m.shredCancelAnim -= dt * 3.8
+		if m.shredCancelAnim < 0 {
+			m.shredCancelAnim = 0
+		}
+	}
+
+	if m.shredDeletedScreen && m.shredDeletedFade < 1.0 {
+		m.shredDeletedFade += dt * 4.5
+		if m.shredDeletedFade > 1.0 {
+			m.shredDeletedFade = 1.0
+		}
+	}
+
+	if m.shredActive {
+		const shredDuration = float32(1.70)
+		m.shredAnim += dt / shredDuration
+		m.shredGridProg = clamp01f(m.shredAnim)
+
+		// В конце резки частиц чуть больше, синхронно с ускорением подачи
+		spawnInterval := float32(0.048)
+		if m.shredAnim > 0.72 {
+			spawnInterval = 0.028
+		}
+		if m.shredAnim >= 0.06 && m.shredAnim <= 0.97 {
+			m.shredSpawnAccum += dt
+			for m.shredSpawnAccum >= spawnInterval {
+				m.shredSpawnAccum -= spawnInterval
+				m.spawnShredParticles(2)
+			}
+		}
+
+		if m.shredAnim >= 1.0 {
+			m.shredActive = false
+			m.shredAnim = 0
+			m.shredProgress = 0
+			m.shredGridProg = 1.0
+			m.spawnShredParticles(9)
+			m.finishShred(m.shredEntry)
+		}
+	} else {
+		if m.shredGridReversing {
+			m.shredGridProg -= dt * 3.8
+			if m.shredGridProg <= 0 {
+				m.shredGridProg = 0
+				m.shredGridReversing = false
+			}
+		}
+		if !m.shredDragging && m.shredProgress > 0 {
+			m.shredProgress -= m.shredProgress * dt * 14.0
+			if m.shredProgress < 0.01 {
+				m.shredProgress = 0
+			}
+		}
+	}
+
+	if len(m.shredParticles) > 0 {
+		alive := m.shredParticles[:0]
+		for _, p := range m.shredParticles {
+			p.life -= dt
+			if p.life <= 0 {
+				continue
+			}
+			p.x += p.vx * dt
+			p.y += p.vy * dt
+			p.vy += 32.0 * dt
+			p.vx *= 1.0 - dt*2.5
+			alive = append(alive, p)
+		}
+		m.shredParticles = alive
+	}
+}
+
+func (m *SensorModule) finishShred(entry ClipEntry) {
+	idx := -1
+	for i, c := range m.Clips {
+		if sameClipEntry(c, entry) {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		m.Clips = append(m.Clips[:idx], m.Clips[idx+1:]...)
+		m.saveClips()
+		if m.selectedClipIdx == idx {
+			m.selectedClipIdx = -1
+			m.ClearScreenshot()
+		} else if m.selectedClipIdx > idx {
+			m.selectedClipIdx--
+		}
+		m.rowMenu.Close()
+	}
+
+	targetPath, willRecycle, name := shredEntryInfo(entry)
 
 	if targetPath != "" {
 		for i := len(m.Attachments) - 1; i >= 0; i-- {
@@ -771,13 +1075,15 @@ func (m *SensorModule) shredSelectedClip() {
 		}
 	}
 
-	deletedFromDisk := false
+	recycled := false
 	removeErr := false
-	if isManagedOSMFile(targetPath) {
-		if err := os.Remove(targetPath); err == nil {
-			deletedFromDisk = true
-		} else if !os.IsNotExist(err) {
-			removeErr = true
+	if willRecycle {
+		if _, err := os.Stat(targetPath); err == nil {
+			if err := MoveFileToRecycleBinWin(targetPath); err == nil {
+				recycled = true
+			} else {
+				removeErr = true
+			}
 		}
 	}
 
@@ -785,15 +1091,27 @@ func (m *SensorModule) shredSelectedClip() {
 		m.OnFileDeleted(targetPath)
 	}
 
+	// Показываем финальный экран «ФАЙЛ УДАЛЁН» поверх собранных красных квадратов до выбора другого файла
+	m.shredDeletedScreen = true
+	m.shredDeletedFade = 0
+	m.shredDeletedRecycled = recycled
+	if recycled {
+		m.shredDeletedPath = targetPath
+	} else {
+		m.shredDeletedPath = ""
+	}
+	m.shredGridProg = 1.0
+	m.shredGridReversing = false
+
 	switch {
 	case removeErr:
-		m.setStatus("Убрано из списка (файл занят)", 2.2)
-	case deletedFromDisk:
-		m.setStatus("Удалено с диска и из списка", 2.2)
+		m.setDangerStatus("Убрано из списка (файл занят)", 2.8)
+	case recycled:
+		m.setDangerStatus("В Корзине: "+truncateRunes(name, 26), 3.2)
 	case targetPath != "":
-		m.setStatus("Убрано из списка (внешний файл цел)", 2.2)
+		m.setStatus("Убрано из списка (внешний файл цел)", 2.4)
 	default:
-		m.setStatus("Убрано из истории буфера", 2.0)
+		m.setStatus("Удалено из истории буфера", 2.0)
 	}
 }
 
@@ -1005,6 +1323,7 @@ func (m *SensorModule) Tick(dt float32) {
 		m.recCountdownEnd = 0
 		m.startRecordingNow()
 	}
+	m.stepShredder(dt)
 
 	// 1. Проверяем результат окна выбора файлов Windows
 	select {
@@ -1441,8 +1760,22 @@ func (m *SensorModule) shotChatBtnRect(cx, cy float32) rl.Rectangle {
 func (m *SensorModule) shotBoardBtnRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx+88, cy-86, 36, 18)
 }
+func (m *SensorModule) recycleBinBtnRect(cx, cy float32) rl.Rectangle {
+	return rl.NewRectangle(cx+50, cy-86, 74, 18)
+}
 func (m *SensorModule) shredderBoxRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx+50, cy-65, 74, 47)
+}
+func (m *SensorModule) shredderAnimRect(cx, cy float32) rl.Rectangle {
+	base := m.shredderBoxRect(cx, cy)
+	extra := float32(21.0) * easeOutCubic(m.shredExpand)
+	return rl.NewRectangle(base.X, base.Y-extra, base.Width, base.Height+extra)
+}
+func (m *SensorModule) shredCancelBtnRect(shredR rl.Rectangle) rl.Rectangle {
+	return rl.NewRectangle(shredR.X+4, shredR.Y+4, shredR.Width-8, 15)
+}
+func (m *SensorModule) previewWarnBarRect(pBox rl.Rectangle) rl.Rectangle {
+	return rl.NewRectangle(pBox.X+3, pBox.Y+pBox.Height-17, pBox.Width-6, 14)
 }
 func (m *SensorModule) openDirBtnRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx-44, cy-10, 42, 19)
@@ -1507,19 +1840,56 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		m.previewScroll.Dragging = false
 	}
 
-	// Перетаскивание иконки файла в Шредер
-	shredR := m.shredderBoxRect(cx, cy)
+	// Шредер: задержка раскрытия вверх, отмена через янтарную кнопку / превью, перетаскивание в щель
+	baseShredR := m.shredderBoxRect(cx, cy)
+	shredR := m.shredderAnimRect(cx, cy)
 	hasSelected := m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips)
-	if hasSelected {
-		if rl.IsMouseButtonPressed(rl.MouseButtonLeft) && rl.CheckCollisionPointRec(mouse, shredR) {
+	inBaseShred := rl.CheckCollisionPointRec(mouse, baseShredR)
+	inAnimShred := rl.CheckCollisionPointRec(mouse, shredR)
+
+	dtFrame := rl.GetFrameTime()
+	if dtFrame > 0.05 {
+		dtFrame = 0.05
+	}
+	if hasSelected && !m.shredActive && !m.shredDragging {
+		if m.shredExpand > 0.12 && inAnimShred {
+			m.shredWantExpand = true
+		} else if inBaseShred {
+			m.shredHoverTime += dtFrame
+			if m.shredHoverTime >= 0.17 {
+				m.shredWantExpand = true
+			}
+		} else {
+			m.shredHoverTime = 0
+			m.shredWantExpand = false
+		}
+	} else if !hasSelected {
+		m.shredHoverTime = 0
+		m.shredWantExpand = false
+	}
+
+	if m.shredActive {
+		cancelInPreview := rl.CheckCollisionPointRec(mouse, m.previewWarnBarRect(pBox))
+		if (rl.IsMouseButtonPressed(rl.MouseButtonLeft) || rl.IsMouseButtonPressed(rl.MouseButtonRight)) &&
+			(inAnimShred || cancelInPreview) {
+			m.cancelShred(true)
+			return true
+		}
+	} else if hasSelected {
+		if rl.IsMouseButtonPressed(rl.MouseButtonLeft) && inAnimShred && (inBaseShred || m.shredExpand > 0.35) {
 			m.shredDragging = true
+			m.shredWantExpand = true
+			m.shredCancelAnim = 0
 			return true
 		}
 		if m.shredDragging {
-			topY := shredR.Y + 11
-			botY := shredR.Y + shredR.Height - 10
+			// Верх и низ хода листа внутри расширенного блока
+			bodyY := shredR.Y + shredR.Height - 24
+			slotY := bodyY + 3.2
+			dragTopY := shredR.Y + 13
+			dragBotY := slotY + 2
 			if rl.IsMouseButtonDown(rl.MouseButtonLeft) {
-				p := (mouse.Y - topY) / (botY - topY)
+				p := (mouse.Y - dragTopY) / (dragBotY - dragTopY)
 				if p < 0 {
 					p = 0
 				} else if p > 1 {
@@ -1529,9 +1899,12 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 				return true
 			}
 			m.shredDragging = false
-			if m.shredProgress >= 0.78 {
-				m.shredEatAnim = 1.0
-				m.shredSelectedClip()
+			if m.shredProgress >= 0.62 {
+				const docH = float32(15)
+				startTop := shredR.Y + 5
+				endTop := slotY - docH*0.52
+				curDocY := startTop + (endTop-startTop)*m.shredProgress
+				m.startShredSelected(curDocY - slotY)
 			}
 			return true
 		}
@@ -1548,20 +1921,13 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 			}
 			return true
 		}
-		if rl.CheckCollisionPointRec(mouse, m.pickDirBtnRect(cx, cy)) {
-			if HasCustomMediaDir() {
-				_ = SetOSMMediaDir("")
-				m.setStatus("Папка сохранения: по умолчанию", 2.2)
-			} else {
-				m.setStatus("Уже используется папка по умолчанию", 1.8)
-			}
-			return true
-		}
 	}
 
 	if !rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
 		return false
 	}
+
+	showRecycleBtn := m.shredDeletedScreen && m.shredDeletedRecycled && m.shredDeletedPath != "" && !hasSelected
 
 	switch {
 	case rl.CheckCollisionPointRec(mouse, m.areaBtnRect(cx, cy)):
@@ -1577,6 +1943,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recBtnRect(cx, cy)):
+		m.cancelShred(true)
 		m.ActiveTab = "record"
 		m.recWinPickerOpen = false
 		return true
@@ -1585,11 +1952,19 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		m.OpenFilePicker()
 		return true
 
-	case (hasSelected || m.HasShot() || m.HasAttachments()) && rl.CheckCollisionPointRec(mouse, m.shotChatBtnRect(cx, cy)):
+	case showRecycleBtn && rl.CheckCollisionPointRec(mouse, m.recycleBinBtnRect(cx, cy)):
+		if err := OpenRecycleBinAndSelect(m.shredDeletedPath); err != nil {
+			m.setDangerStatus("Не удалось открыть Корзину", 2.2)
+		} else {
+			m.setStatus("Корзина: "+truncateRunes(filepath.Base(m.shredDeletedPath), 22), 2.4)
+		}
+		return true
+
+	case !showRecycleBtn && m.shredExpand < 0.35 && !m.shredActive && (hasSelected || m.HasShot() || m.HasAttachments()) && rl.CheckCollisionPointRec(mouse, m.shotChatBtnRect(cx, cy)):
 		m.sendSelectedToChat()
 		return true
 
-	case (hasSelected || m.HasShot()) && rl.CheckCollisionPointRec(mouse, m.shotBoardBtnRect(cx, cy)):
+	case !showRecycleBtn && m.shredExpand < 0.35 && !m.shredActive && (hasSelected || m.HasShot()) && rl.CheckCollisionPointRec(mouse, m.shotBoardBtnRect(cx, cy)):
 		m.sendSelectedToBoard()
 		return true
 
@@ -1610,7 +1985,13 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.pickDirBtnRect(cx, cy)):
-		m.OpenSaveDirPicker()
+		if p := m.selectedFilePath(); p == "" {
+			m.setStatus("Выберите файл или скриншот", 2.0)
+		} else if err := RevealFileInExplorer(p); err != nil {
+			m.setDangerStatus("Файл не найден на диске", 2.2)
+		} else {
+			m.setStatus("В Проводнике: "+truncateRunes(filepath.Base(p), 22), 2.2)
+		}
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.clipToggleBtnRect(cx, cy)):
@@ -1624,6 +2005,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.clipClearBtnRect(cx, cy)):
+		m.cancelShred(false)
 		m.rowMenu.Close()
 		m.Clips = nil
 		m.selectedClipIdx = -1
@@ -1632,6 +2014,11 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		m.Scroll.Offset = 0
 		m.lastClipText = ""
 		m.setStatus("История буфера очищена", 1.8)
+		m.shredDeletedScreen = false
+		m.shredDeletedRecycled = false
+		m.shredDeletedPath = ""
+		m.shredGridReversing = false
+		m.shredGridProg = 0
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, vp):
@@ -1706,6 +2093,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 					m.openClip(i)
 					m.lastClickIdx = -1
 				} else {
+					m.cancelShred(true)
 					m.selectClip(i)
 					m.lastClickIdx = i
 					m.lastClickAt = now
@@ -1787,9 +2175,8 @@ func (m *SensorModule) updateWindowPicker(cx, cy float32, mouse rl.Vector2) bool
 	return false
 }
 
-
 func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
-		if m.recWinWarnOpen {
+	if m.recWinWarnOpen {
 		if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
 			okBtn := rl.NewRectangle(cx-96, cy+66, 114, 24)
 			backBtn := rl.NewRectangle(cx+24, cy+66, 72, 24)
@@ -1937,7 +2324,7 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 				m.applyCustomDelay()
 				m.recDelayFocused = false
 			}
-						if rec.Config.WindowHWND != 0 && !m.recWinWarnShown {
+			if rec.Config.WindowHWND != 0 && !m.recWinWarnShown {
 				m.recWinWarnOpen = true
 				return true
 			}
@@ -2063,18 +2450,27 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 	}
 	drawHubBtn(m.Font, m.fileBtnRect(cx, cy), "+ ФАЙЛ", 9.2, false, false, mouse, alphaMul)
 
-	// 3. Превью снимка + кнопки действий и Шредер
+	// 3. Превью снимка + красные квадраты / экран удаления + кнопки действий и Шредер
 	pBox := m.previewBoxRect(cx, cy)
+	shredR := m.shredderAnimRect(cx, cy)
+	hasSel := m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips)
+	hoverShred := (hasSel && rl.CheckCollisionPointRec(mouse, shredR)) || m.shredDragging
+	showWarnBar := m.shredActive || (hasSel && (hoverShred || m.shredExpand > 0.15))
+
 	bg := colInputBG
 	bg.A = uint8(255 * alphaMul)
 	pBrd := ColLine
-	if m.HasAttachments() {
+	if m.shredDeletedScreen || m.shredActive {
+		pBrd = colCloseRed
+	} else if showWarnBar {
+		pBrd = colShredAmber
+	} else if m.HasAttachments() {
 		pBrd = colBrightCyan
 	}
-	pBrd.A = uint8(210 * alphaMul)
+	pBrd.A = uint8(215 * alphaMul)
 	rl.DrawRectangleRounded(pBox, 0.14, 6, bg)
-	rl.DrawRectangleRoundedLinesEx(pBox, 0.14, 6, 1, pBrd)
 
+	// 3а. Основное содержимое превью (картинка или текст)
 	if m.HasShot() {
 		pad := float32(4)
 		imgBox := rl.NewRectangle(pBox.X+pad, pBox.Y+pad, pBox.Width-pad*2, pBox.Height-pad*2)
@@ -2092,17 +2488,9 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 			dst.Width = newW
 		}
 		rl.DrawTexturePro(m.shotTex, src, dst, rl.Vector2{}, 0, color.RGBA{255, 255, 255, uint8(245 * alphaMul)})
-
-		badge := fmt.Sprintf("%dx%d • %s", m.ShotW, m.ShotH, m.ShotTime)
-		bw := rl.MeasureTextEx(m.Font, badge, 8.5, 0.4).X
-		bRect := rl.NewRectangle(pBox.X+4, pBox.Y+pBox.Height-15, bw+8, 12)
-		rl.DrawRectangleRounded(bRect, 0.35, 4, color.RGBA{2, 6, 23, uint8(255 * alphaMul)})
-		cB := colBrightCyan
-		cB.A = uint8(240 * alphaMul)
-		rl.DrawTextEx(m.Font, badge, rl.NewVector2(bRect.X+4, bRect.Y+2), 8.5, 0.4, cB)
 	} else if len(m.previewLines) > 0 {
 		m.drawTextPreview(pBox, alphaMul)
-	} else {
+	} else if !m.shredDeletedScreen {
 		e1 := "Снимок / файлы"
 		e2 := "Захват, + ФАЙЛ или Ctrl+C"
 		w1 := rl.MeasureTextEx(m.Font, e1, 10.2, 0.5).X
@@ -2113,27 +2501,128 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 		rl.DrawTextEx(m.Font, e2, rl.NewVector2(pBox.X+(pBox.Width-w2)/2, pBox.Y+37), 8.8, 0.4, cE)
 	}
 
-	hasSel := m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips)
-	chatAlpha := alphaMul
-	if !hasSel && !m.HasShot() && !m.HasAttachments() {
-		chatAlpha = alphaMul * 0.4
+	// 3б. Слой красных квадратов и экран «ФАЙЛ УДАЛЁН» (строго ПОД разрешением и подсказками)
+	if m.shredGridProg > 0.005 || m.shredDeletedScreen {
+		m.drawPreviewShredOverlay(pBox, alphaMul)
 	}
-	shotAlpha := alphaMul
-	if !hasSel && !m.HasShot() {
-		shotAlpha = alphaMul * 0.4
+
+	// 3в. Бейдж разрешения поверх квадратов (уходит в верхний угол, если снизу открыта плашка)
+	if m.HasShot() {
+		badge := fmt.Sprintf("%dx%d • %s", m.ShotW, m.ShotH, m.ShotTime)
+		bw := rl.MeasureTextEx(m.Font, badge, 8.5, 0.4).X
+		badgeY := pBox.Y + pBox.Height - 15
+		if showWarnBar {
+			badgeY = pBox.Y + 4
+		}
+		bRect := rl.NewRectangle(pBox.X+4, badgeY, bw+8, 12)
+		rl.DrawRectangleRounded(bRect, 0.35, 4, color.RGBA{2, 6, 23, uint8(235 * alphaMul)})
+		cB := colBrightCyan
+		cB.A = uint8(240 * alphaMul)
+		rl.DrawTextEx(m.Font, badge, rl.NewVector2(bRect.X+4, bRect.Y+2), 8.5, 0.4, cB)
 	}
-	chatLbl := "> ЧАТ"
-	if m.HasAttachments() {
-		chatLbl = fmt.Sprintf("> (%d)", len(m.Attachments))
+
+	// 3г. Янтарная плашка предупреждения / кнопка отмены поверх нижней части превью
+	if showWarnBar {
+		entry := m.shredEntry
+		if !m.shredActive {
+			entry = m.Clips[m.selectedClipIdx]
+		}
+		targetPath, willRecycle, _ := shredEntryInfo(entry)
+
+		warnTxt := "УДАЛИТ ИЗ СПИСКА"
+		if m.shredActive {
+			warnTxt = "ОТМЕНА (КЛИК / ESC)"
+		} else if willRecycle {
+			warnTxt = "! УДАЛИТ ФАЙЛ В КОРЗИНУ"
+		} else if targetPath != "" {
+			warnTxt = "УБЕРЁТ ИЗ СПИСКА (ФАЙЛ ЦЕЛ)"
+		}
+
+		barR := m.previewWarnBarRect(pBox)
+		barHot := m.shredActive && rl.CheckCollisionPointRec(mouse, barR)
+		pulse := float32(0.84 + 0.16*math.Sin(rl.GetTime()*8.0))
+		barBG := color.RGBA{46, 28, 6, uint8(238 * alphaMul)}
+		if barHot {
+			barBG = color.RGBA{92, 54, 8, uint8(248 * alphaMul)}
+		}
+		barBrd := colShredAmber
+		if barHot {
+			barBrd = colShredAmberBright
+		}
+		barBrd.A = uint8(245 * alphaMul * pulse)
+		rl.DrawRectangleRounded(barR, 0.3, 4, barBG)
+
+		// Сжимающийся янтарный прогресс внутри плашки во время резки
+		if m.shredActive {
+			remW := (barR.Width - 2) * (1.0 - clamp01f(m.shredAnim))
+			if remW > 2 {
+				fillC := colShredAmber
+				fillC.A = uint8(70 * alphaMul)
+				rl.DrawRectangleRounded(rl.NewRectangle(barR.X+1, barR.Y+1, remW, barR.Height-2), 0.25, 4, fillC)
+			}
+		}
+
+		rl.DrawRectangleRoundedLinesEx(barR, 0.3, 4, 1, barBrd)
+		fitW := truncateToWidth(m.Font, warnTxt, 8.2, 0.3, barR.Width-8)
+		ww := rl.MeasureTextEx(m.Font, fitW, 8.2, 0.3).X
+		wtCol := colShredAmberBright
+		if barHot {
+			wtCol = rl.White
+		}
+		wtCol.A = uint8(250 * alphaMul)
+		rl.DrawTextEx(m.Font, fitW, rl.NewVector2(barR.X+(barR.Width-ww)*0.5, barR.Y+3), 8.2, 0.3, wtCol)
 	}
-	drawHubBtn(m.Font, m.shotChatBtnRect(cx, cy), chatLbl, 8.6, m.HasAttachments(), false, mouse, chatAlpha)
-	selOnBoard := false
-	if hasSel {
-		selOnBoard = m.isClipOnBoard(m.Clips[m.selectedClipIdx])
-	} else if m.HasShot() && m.HasFileOnBoard != nil {
-		selOnBoard = m.HasFileOnBoard(m.ShotPath)
+
+	rl.DrawRectangleRoundedLinesEx(pBox, 0.14, 6, 1, pBrd)
+
+	// 3д. Кнопка КОРЗИНА (после удаления файла) или > ЧАТ и ДОСКА
+	showRecycleBtn := m.shredDeletedScreen && m.shredDeletedRecycled && m.shredDeletedPath != "" && !hasSel
+	if showRecycleBtn {
+		recR := m.recycleBinBtnRect(cx, cy)
+		recHot := rl.CheckCollisionPointRec(mouse, recR)
+		recBG := color.RGBA{46, 28, 6, uint8(235 * alphaMul)}
+		recBrd := colShredAmber
+		recTxt := colShredAmberBright
+		if recHot {
+			recBG = color.RGBA{92, 54, 8, uint8(248 * alphaMul)}
+			recBrd = colShredAmberBright
+			recTxt = rl.White
+		}
+		recBrd.A = uint8(245 * alphaMul)
+		recTxt.A = uint8(250 * alphaMul)
+		rl.DrawRectangleRounded(recR, 0.3, 6, recBG)
+		rl.DrawRectangleRoundedLinesEx(recR, 0.3, 6, 1, recBrd)
+
+		lbl := "КОРЗИНА"
+		lw := rl.MeasureTextEx(m.Font, lbl, 8.6, 0.4).X
+		rl.DrawTextEx(m.Font, lbl, rl.NewVector2(recR.X+(recR.Width-lw)*0.5, recR.Y+(recR.Height-8.6)*0.5), 8.6, 0.4, recTxt)
+	} else {
+		btnFade := 1.0 - clamp01f(m.shredExpand*1.4)
+		if btnFade > 0.02 {
+			chatAlpha := alphaMul * btnFade
+			if !hasSel && !m.HasShot() && !m.HasAttachments() {
+				chatAlpha *= 0.4
+			}
+			shotAlpha := alphaMul * btnFade
+			if !hasSel && !m.HasShot() {
+				shotAlpha *= 0.4
+			}
+			chatLbl := "> ЧАТ"
+			if m.HasAttachments() {
+				chatLbl = fmt.Sprintf("> (%d)", len(m.Attachments))
+			}
+			drawHubBtn(m.Font, m.shotChatBtnRect(cx, cy), chatLbl, 8.6, m.HasAttachments(), false, mouse, chatAlpha)
+			selOnBoard := false
+			if hasSel {
+				selOnBoard = m.isClipOnBoard(m.Clips[m.selectedClipIdx])
+			} else if m.HasShot() && m.HasFileOnBoard != nil {
+				selOnBoard = m.HasFileOnBoard(m.ShotPath)
+			}
+			drawHubBtn(m.Font, m.shotBoardBtnRect(cx, cy), "ДОСКА", 8.6, selOnBoard, false, mouse, shotAlpha)
+		}
 	}
-	drawHubBtn(m.Font, m.shotBoardBtnRect(cx, cy), "ДОСКА", 8.6, selOnBoard, false, mouse, shotAlpha)
+
+	// Шредер рисуется поверх, чтобы при раскрытии плавно перекрывать ЧАТ / ДОСКА
 	m.drawShredderWidget(cx, cy, mouse, alphaMul)
 
 	// 4. Панель буфера обмена и файлов
@@ -2145,7 +2634,13 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 	openDirR := m.openDirBtnRect(cx, cy)
 	pickDirR := m.pickDirBtnRect(cx, cy)
 	drawHubBtn(m.Font, openDirR, "ПАПКА", 8.5, false, false, mouse, alphaMul)
-	drawHubBtn(m.Font, pickDirR, "ПУТЬ", 8.5, HasCustomMediaDir(), false, mouse, alphaMul)
+
+	selPath := m.selectedFilePath()
+	pickDirAlpha := alphaMul
+	if selPath == "" {
+		pickDirAlpha *= 0.45
+	}
+	drawHubBtn(m.Font, pickDirR, "ПУТЬ", 8.5, false, false, mouse, pickDirAlpha)
 
 	togLbl := "ВЫКЛ"
 	if m.WatchClipboard {
@@ -2157,14 +2652,20 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 	// 5. История буфера (текст, скриншоты, файлы)
 	vp := m.listViewportRect(cx, cy)
 	hoveredHint := ""
-	if rl.CheckCollisionPointRec(mouse, openDirR) {
+	if showRecycleBtn && rl.CheckCollisionPointRec(mouse, m.recycleBinBtnRect(cx, cy)) {
+		hoveredHint = "Открыть в Корзине: " + filepath.Base(m.shredDeletedPath)
+	} else if rl.CheckCollisionPointRec(mouse, openDirR) {
 		if HasCustomMediaDir() {
 			hoveredHint = "ЛКМ: папка ОСМ • ПКМ: папка сохранения"
 		} else {
 			hoveredHint = "Открыть корневую папку данных ОСМ"
 		}
 	} else if rl.CheckCollisionPointRec(mouse, pickDirR) {
-		hoveredHint = "ЛКМ: папка сохранения • ПКМ: сброс (" + filepath.Base(OSMMediaRoot()) + ")"
+		if selPath != "" {
+			hoveredHint = "Показать в Проводнике: " + filepath.Base(selPath)
+		} else {
+			hoveredHint = "Выберите файл, чтобы открыть его в Проводнике"
+		}
 	}
 
 	uiBeginScissor(int32(vp.X)-1, int32(vp.Y)-1, int32(vp.Width)+2, int32(vp.Height)+2)
@@ -2212,7 +2713,44 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 				}
 				rBG.A = uint8(float32(rBG.A) * alphaMul)
 				rBrd.A = uint8(bA * alphaMul)
+				shredRowProg := float32(0)
+				if (m.shredActive || m.shredGridReversing) && m.shredGridProg > 0.005 && sameClipEntry(entry, m.shredEntry) {
+					shredRowProg = clamp01f(m.shredGridProg)
+					rBrd = color.RGBA{
+						R: uint8(float32(rBrd.R)*(1-shredRowProg) + float32(colCloseRed.R)*shredRowProg),
+						G: uint8(float32(rBrd.G)*(1-shredRowProg) + float32(colCloseRed.G)*shredRowProg),
+						B: uint8(float32(rBrd.B)*(1-shredRowProg) + float32(colCloseRed.B)*shredRowProg),
+						A: uint8(240 * alphaMul),
+					}
+				}
 				rl.DrawRectangleRounded(row, 0.28, 6, rBG)
+
+				if shredRowProg > 0.005 {
+					fillW := (row.Width - 2) * shredRowProg
+					fillC := color.RGBA{225, 29, 72, uint8(118 * alphaMul)}
+					if fillW >= 8 {
+						rl.DrawRectangleRounded(rl.NewRectangle(row.X+1, row.Y+1, fillW, row.Height-2), 0.24, 4, fillC)
+					} else if fillW > 1 {
+						rl.DrawRectangleRec(rl.NewRectangle(row.X+1, row.Y+1, fillW, row.Height-2), fillC)
+					}
+					// Квадратный цифровой край на фронте заполнения
+					fx := row.X + 1 + fillW
+					if fx < row.X+row.Width-4 {
+						sq := float32(5.0)
+						for k := 0; k < 4; k++ {
+							sy := row.Y + 2 + float32(k)*5.8
+							jitter := float32(math.Sin(rl.GetTime()*22.0+float64(k*2+i))) * 2.5
+							sqX := fx - 2 + jitter
+							if sqX >= row.X+1 && sqX+sq <= row.X+row.Width-1 {
+								rl.DrawRectangleRec(
+									rl.NewRectangle(sqX, sy, sq, sq),
+									color.RGBA{244, 63, 94, uint8(185 * alphaMul)},
+								)
+							}
+						}
+					}
+				}
+
 				rl.DrawRectangleRoundedLinesEx(row, 0.28, 6, 1, rBrd)
 
 				cTime := ColBorder
@@ -2292,12 +2830,44 @@ func (m *SensorModule) Draw(cx, cy float32, alphaMul float32) {
 	m.Scroll.Draw(m.scrollTrackRect(cx, cy), vp.Height, m.totalClipListH(), alphaMul)
 
 	// 6. Нижняя строка статуса
-	status := "> в чат • Д на доску • К копия"
+	status := "Три точки — меню • Шредер — в Корзину"
 	cSt := ColMuted
-	if rl.GetTime() < m.statusUntil && m.statusText != "" {
+	switch {
+	case m.shredActive:
+		status = "Идёт удаление • нажмите ОТМЕНА или Esc"
+		cSt = colShredAmberBright
+	case m.shredDragging && hasSel:
+		targetPath, willRecycle, name := shredEntryInfo(m.Clips[m.selectedClipIdx])
+		if willRecycle {
+			status = "ВНИМАНИЕ: " + truncateRunes(name, 20) + " уйдёт в Корзину!"
+			cSt = colShredAmberBright
+		} else if targetPath != "" {
+			status = "Уберёт из списка (внешний файл на диске останется)"
+			cSt = colBrightCyan
+		} else {
+			status = "Удалит запись из истории буфера"
+			cSt = colShredAmber
+		}
+	case hoverShred:
+		targetPath, willRecycle, _ := shredEntryInfo(m.Clips[m.selectedClipIdx])
+		if willRecycle {
+			status = "ШРЕДЕР: потяните вниз — удалит файл в Корзину!"
+			cSt = colShredAmber
+		} else if targetPath != "" {
+			status = "ШРЕДЕР: потяните вниз — убрать из списка (файл цел)"
+			cSt = ColText
+		} else {
+			status = "ШРЕДЕР: потяните вниз — удалить запись буфера"
+			cSt = colShredAmber
+		}
+	case rl.GetTime() < m.statusUntil && m.statusText != "":
 		status = m.statusText
-		cSt = colBrightCyan
-	} else if hoveredHint != "" {
+		if m.statusDanger {
+			cSt = colCloseRed
+		} else {
+			cSt = colBrightCyan
+		}
+	case hoveredHint != "":
 		status = hoveredHint
 		cSt = ColText
 	}
@@ -2641,7 +3211,7 @@ func (m *SensorModule) drawWindowWarnCard(cx, cy float32, mouse rl.Vector2, alph
 	rl.DrawRectangleRounded(box, 0.14, 6, bg)
 	rl.DrawRectangleRoundedLinesEx(box, 0.14, 6, 1, brd)
 
-		lines := []struct {
+	lines := []struct {
 		text string
 		col  color.RGBA
 	}{
@@ -2671,7 +3241,6 @@ func (m *SensorModule) drawWindowWarnCard(cx, cy float32, mouse rl.Vector2, alph
 		y += 12.6
 	}
 
-
 	okBtn := rl.NewRectangle(cx-96, cy+66, 114, 24)
 	backBtn := rl.NewRectangle(cx+24, cy+66, 72, 24)
 	drawHubBtn(m.Font, okBtn, "ПОНЯТНО, СТАРТ", 9.2, true, false, mouse, alphaMul)
@@ -2679,7 +3248,6 @@ func (m *SensorModule) drawWindowWarnCard(cx, cy float32, mouse rl.Vector2, alph
 
 	drawHubStatus(m.Font, cx, cy+115, "Кодек: "+m.Recorder.EncoderLabel(), colBrightCyan, alphaMul)
 }
-
 
 func parseResolutionText(s string) (int, int, bool) {
 	clean := strings.TrimSpace(strings.ToLower(s))
@@ -2924,100 +3492,459 @@ func (m *SensorModule) drawRecordAudioSlider(cx, cy float32, mouse rl.Vector2, a
 	}
 }
 
-func (m *SensorModule) drawShredderWidget(cx, cy float32, mouse rl.Vector2, alphaMul float32) {
-	r := m.shredderBoxRect(cx, cy)
-	hasSel := m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips)
+func drawShredDocMiniIcon(entry ClipEntry, docX, docY, docW, docH float32, alphaMul float32) {
+	icCol := color.RGBA{6, 18, 36, uint8(230 * alphaMul)}
+	cx := docX + docW*0.5
+	cy := docY + docH*0.54
 
-	dt := rl.GetFrameTime()
-	if dt > 0.05 {
-		dt = 0.05
+	switch {
+	case entry.FilePath != "" && IsVideoFile(entry.FilePath):
+		// Маленький треугольник Play
+		rl.DrawTriangle(
+			rl.NewVector2(cx-2.4, cy-3.2),
+			rl.NewVector2(cx-2.4, cy+3.2),
+			rl.NewVector2(cx+3.2, cy),
+			icCol,
+		)
+	case entry.ImagePath != "":
+		// Мини-рамка фото с «горкой»
+		rl.DrawRectangleLinesEx(rl.NewRectangle(docX+2.6, docY+3.5, docW-5.2, docH-6.5), 1.0, icCol)
+		rl.DrawTriangle(
+			rl.NewVector2(docX+4.0, docY+docH-3.6),
+			rl.NewVector2(cx+0.8, docY+docH-3.6),
+			rl.NewVector2(docX+6.5, cy-0.5),
+			icCol,
+		)
+		rl.DrawCircleV(rl.NewVector2(docX+docW-4.8, docY+5.8), 1.1, icCol)
+	case entry.FilePath != "" && isVoiceAudioFile(ChatAttachment{Path: entry.FilePath, Ext: entry.FileExt}):
+		// Эквалайзер из 3 полосок
+		rl.DrawLineEx(rl.NewVector2(cx-3.0, cy-1.8), rl.NewVector2(cx-3.0, cy+2.8), 1.3, icCol)
+		rl.DrawLineEx(rl.NewVector2(cx, cy-3.4), rl.NewVector2(cx, cy+3.2), 1.3, icCol)
+		rl.DrawLineEx(rl.NewVector2(cx+3.0, cy-1.4), rl.NewVector2(cx+3.0, cy+2.6), 1.3, icCol)
+	default:
+		// Обычный документ / текст — три строчки
+		rl.DrawLineEx(rl.NewVector2(docX+2.6, docY+4.5), rl.NewVector2(docX+docW-2.6, docY+4.5), 1.1, icCol)
+		rl.DrawLineEx(rl.NewVector2(docX+2.6, docY+8.0), rl.NewVector2(docX+docW-2.6, docY+8.0), 1.1, icCol)
+		rl.DrawLineEx(rl.NewVector2(docX+2.6, docY+11.5), rl.NewVector2(docX+docW-4.4, docY+11.5), 1.1, icCol)
 	}
-	if !m.shredDragging {
-		if m.shredEatAnim > 0 {
-			m.shredEatAnim -= dt * 2.8
-			if m.shredEatAnim < 0 {
-				m.shredEatAnim = 0
-				m.shredProgress = 0
-			}
-		} else if m.shredProgress > 0 {
-			m.shredProgress -= m.shredProgress * dt * 14.0
-			if m.shredProgress < 0.01 {
-				m.shredProgress = 0
-			}
+}
+
+func drawRoundedRectGlint(r rl.Rectangle, phase, tailFrac float32, alphaMul float32) {
+	inset := float32(1.0)
+	x0, y0 := r.X+inset, r.Y+inset
+	w, h := r.Width-inset*2, r.Height-inset*2
+	if w <= 4 || h <= 4 {
+		return
+	}
+	perim := 2.0 * (w + h)
+	ptAt := func(dist float32) rl.Vector2 {
+		d := float32(math.Mod(float64(dist), float64(perim)))
+		if d < 0 {
+			d += perim
+		}
+		switch {
+		case d < w:
+			return rl.NewVector2(x0+d, y0)
+		case d < w+h:
+			return rl.NewVector2(x0+w, y0+(d-w))
+		case d < 2*w+h:
+			return rl.NewVector2(x0+w-(d-w-h), y0+h)
+		default:
+			return rl.NewVector2(x0, y0+h-(d-2*w-h))
 		}
 	}
 
-	vibX := float32(0)
-	if m.shredEatAnim > 0 {
-		vibX = float32(math.Sin(rl.GetTime()*75.0)) * 2.2 * m.shredEatAnim
-	} else if m.shredDragging && m.shredProgress >= 0.78 {
-		vibX = float32(math.Sin(rl.GetTime()*55.0)) * 1.1
+	const segs = 14
+	for s := 0; s < segs; s++ {
+		t0 := float32(s) / float32(segs)
+		t1 := float32(s+1) / float32(segs)
+		p0 := ptAt((phase - tailFrac*(1.0-t0)) * perim)
+		p1 := ptAt((phase - tailFrac*(1.0-t1)) * perim)
+
+		// Плавный градиент: алый хвост -> янтарь -> яркий тёпло-белый нос блика
+		var c color.RGBA
+		if t1 < 0.65 {
+			k := t1 / 0.65
+			c = color.RGBA{
+				R: uint8(244 + 1*k),
+				G: uint8(63 + 95*k),
+				B: uint8(94 - 83*k),
+				A: uint8(230 * t1 * t1 * alphaMul),
+			}
+		} else {
+			k := (t1 - 0.65) / 0.35
+			c = color.RGBA{
+				R: 255,
+				G: uint8(158 + 85*k),
+				B: uint8(11 + 195*k),
+				A: uint8(250 * t1 * alphaMul),
+			}
+		}
+		rl.DrawLineEx(p0, p1, 1.1+t1*1.1, c)
+	}
+}
+
+func (m *SensorModule) drawPreviewShredOverlay(pBox rl.Rectangle, alphaMul float32) {
+	innerX := pBox.X + 2
+	innerY := pBox.Y + 2
+	innerW := pBox.Width - 4
+	innerH := pBox.Height - 4
+	if innerW <= 4 || innerH <= 4 {
+		return
 	}
 
+	total := shredGridCols * shredGridRows
+	if len(m.shredGridOrder) != total {
+		m.initShredGridOrder()
+	}
+
+	cellW := innerW / float32(shredGridCols)
+	cellH := innerH / float32(shredGridRows)
+
+	uiBeginScissor(int32(innerX), int32(innerY), int32(innerW), int32(innerH))
+
+	// Неперекрывающаяся сетка красных квадратов
+	for rank, cellIdx := range m.shredGridOrder {
+		t0 := (float32(rank) / float32(total)) * 0.88
+		age := clamp01f((m.shredGridProg - t0) / 0.12)
+		if age <= 0 {
+			continue
+		}
+		col := cellIdx % shredGridCols
+		row := cellIdx / shredGridCols
+		cx := innerX + float32(col)*cellW
+		cy := innerY + float32(row)*cellH
+
+		// Небольшой оттеночный разброс ячеек для живой «мозаики»
+		shade := uint8((cellIdx * 29) % 30)
+		baseR := uint8(112 + shade)
+		baseG := uint8(16 + shade/5)
+		baseB := uint8(34 + shade/3)
+		if m.shredDeletedScreen {
+			baseR = uint8(82 + shade/2)
+			baseG = uint8(12 + shade/6)
+			baseB = uint8(26 + shade/4)
+		}
+		fillC := color.RGBA{baseR, baseG, baseB, uint8(242 * age * alphaMul)}
+		rl.DrawRectangleRec(rl.NewRectangle(cx, cy, cellW+0.6, cellH+0.6), fillC)
+
+		// Короткая яркая вспышка контура в момент появления квадрата
+		if !m.shredDeletedScreen && age < 0.85 {
+			flash := (1.0 - age/0.85) * alphaMul
+			brdC := color.RGBA{251, 113, 133, uint8(220 * flash)}
+			rl.DrawRectangleLinesEx(rl.NewRectangle(cx+0.5, cy+0.5, cellW-0.5, cellH-0.5), 1.0, brdC)
+		}
+	}
+
+	// Финальный экран после сборки всех квадратов: большой треугольник с «!» и «ФАЙЛ УДАЛЁН»
+	if m.shredDeletedScreen {
+		f := easeOutCubic(m.shredDeletedFade) * alphaMul
+		cx := innerX + innerW*0.5
+		triTopY := innerY + 8
+		triBotY := innerY + 41
+		triHalfW := float32(19.0)
+
+		topPt := rl.NewVector2(cx, triTopY)
+		leftPt := rl.NewVector2(cx-triHalfW, triBotY)
+		rightPt := rl.NewVector2(cx+triHalfW, triBotY)
+
+		rl.DrawTriangle(topPt, leftPt, rightPt, color.RGBA{44, 10, 18, uint8(225 * f)})
+		triBrd := colShredAmberBright
+		triBrd.A = uint8(250 * f)
+		rl.DrawLineEx(topPt, leftPt, 2.0, triBrd)
+		rl.DrawLineEx(leftPt, rightPt, 2.0, triBrd)
+		rl.DrawLineEx(rightPt, topPt, 2.0, triBrd)
+		rl.DrawCircleV(topPt, 1.0, triBrd)
+		rl.DrawCircleV(leftPt, 1.0, triBrd)
+		rl.DrawCircleV(rightPt, 1.0, triBrd)
+
+		// Восклицательный знак внутри треугольника
+		rl.DrawLineEx(rl.NewVector2(cx, triTopY+11), rl.NewVector2(cx, triBotY-10), 2.4, triBrd)
+		rl.DrawCircleV(rl.NewVector2(cx, triBotY-5.5), 1.5, triBrd)
+
+		lbl := "УБРАНО ИЗ СПИСКА"
+		if m.shredDeletedRecycled {
+			lbl = "ФАЙЛ В КОРЗИНЕ"
+		}
+		lw := rl.MeasureTextEx(m.Font, lbl, 9.6, 0.45).X
+		cLbl := rl.White
+		cLbl.A = uint8(248 * f)
+		rl.DrawTextEx(m.Font, lbl, rl.NewVector2(cx-lw*0.5, triBotY+5), 9.6, 0.45, cLbl)
+	}
+
+	rl.EndScissorMode()
+}
+
+func (m *SensorModule) drawShredderWidget(cx, cy float32, mouse rl.Vector2, alphaMul float32) {
+	r := m.shredderAnimRect(cx, cy)
+	hasSel := m.selectedClipIdx >= 0 && m.selectedClipIdx < len(m.Clips)
+	hover := rl.CheckCollisionPointRec(mouse, r)
+	now := rl.GetTime()
+
 	effAlpha := alphaMul
-	if !hasSel && m.shredEatAnim <= 0 {
+	if !hasSel && !m.shredActive && len(m.shredParticles) == 0 && m.shredCancelAnim <= 0 {
 		effAlpha *= 0.35
 	}
 
+	hotZone := m.shredActive || (m.shredDragging && m.shredProgress >= 0.62)
+	isEngaged := m.shredActive || m.shredDragging || (hasSel && (hover || m.shredExpand > 0.08))
+
+	// Корпус шредера остаётся на месте, но слегка вибрирует при работе
+	vibX, vibY := float32(0), float32(0)
+	if m.shredActive {
+		vibX = float32(math.Sin(now*96.0)) * 0.9
+		vibY = float32(math.Cos(now*132.0)) * 0.45
+	} else if m.shredDragging && m.shredProgress >= 0.62 {
+		vibX = float32(math.Sin(now*64.0)) * 0.55
+	}
+
+	// Фон и красная обводка опасной области (с бегущим градиентным бликом)
 	bg := colInputBG
-	bg.A = uint8(230 * effAlpha)
+	bg.A = uint8(244 * effAlpha)
 	brd := ColLine
-	if m.shredEatAnim > 0 || (m.shredDragging && m.shredProgress >= 0.78) {
+	if isEngaged {
 		brd = colCloseRed
-	} else if hasSel && rl.CheckCollisionPointRec(mouse, r) {
-		brd = ColBorder
+		bg = color.RGBA{18, 10, 18, uint8(246 * effAlpha)}
 	}
-	brd.A = uint8(210 * effAlpha)
-	rl.DrawRectangleRounded(r, 0.2, 6, bg)
-	rl.DrawRectangleRoundedLinesEx(r, 0.2, 6, 1, brd)
+	brd.A = uint8(225 * effAlpha)
+	rl.DrawRectangleRounded(r, 0.16, 6, bg)
+	rl.DrawRectangleRoundedLinesEx(r, 0.16, 6, 1.1, brd)
 
+	if isEngaged {
+		speed := 0.32
+		tail := float32(0.18)
+		if m.shredActive || hotZone {
+			speed = 0.95
+			tail = 0.24
+		}
+		phase := float32(math.Mod(now*speed, 1.0))
+		drawRoundedRectGlint(r, phase, tail, effAlpha)
+	}
+
+	// Верхняя янтарная кнопка ОТМЕНА (появляется в расширенной шапке во время резки)
+	if m.shredActive && m.shredExpand > 0.45 {
+		cBtn := m.shredCancelBtnRect(r)
+		cHot := rl.CheckCollisionPointRec(mouse, cBtn)
+		cA := alphaMul * clamp01f((m.shredExpand-0.45)/0.55)
+
+		cBG := color.RGBA{50, 30, 6, uint8(240 * cA)}
+		if cHot {
+			cBG = color.RGBA{96, 56, 8, uint8(248 * cA)}
+		}
+		cBrd := colShredAmber
+		if cHot {
+			cBrd = colShredAmberBright
+		}
+		cBrd.A = uint8(245 * cA)
+		rl.DrawRectangleRounded(cBtn, 0.32, 4, cBG)
+
+		// Сжимающийся прогрессбар оставшегося времени отмены
+		remW := (cBtn.Width - 2) * (1.0 - clamp01f(m.shredAnim))
+		if remW > 1.5 {
+			pFill := colShredAmber
+			pFill.A = uint8(85 * cA)
+			rl.DrawRectangleRounded(rl.NewRectangle(cBtn.X+1, cBtn.Y+1, remW, cBtn.Height-2), 0.25, 4, pFill)
+		}
+		rl.DrawRectangleRoundedLinesEx(cBtn, 0.32, 4, 1.0, cBrd)
+
+		lbl := "ОТМЕНА"
+		tw := rl.MeasureTextEx(m.Font, lbl, 7.8, 0.35).X
+		tCol := colShredAmberBright
+		if cHot {
+			tCol = rl.White
+		}
+		tCol.A = uint8(250 * cA)
+		rl.DrawTextEx(m.Font, lbl, rl.NewVector2(cBtn.X+(cBtn.Width-tw)*0.5, cBtn.Y+3.5), 7.8, 0.35, tCol)
+	}
+
+	// Якорь корпуса шредера привязан к нижнему краю контейнера — сам механизм не прыгает при раскрытии
 	midX := r.X + r.Width*0.5
-	topY := r.Y + 11
-	botY := r.Y + r.Height - 11
-	trackC := ColLine
-	trackC.A = uint8(130 * effAlpha)
-	rl.DrawLineEx(rl.NewVector2(midX, topY), rl.NewVector2(midX, botY), 1.2, trackC)
-
-	if hasSel || m.shredEatAnim > 0 {
-		iconY := topY + (botY-topY)*m.shredProgress
-		scale := float32(1.0)
-		if m.shredEatAnim > 0 {
-			iconY = botY
-			scale = m.shredEatAnim
-		}
-		iw := 12 * scale
-		ih := 14 * scale
-		ix := midX - iw*0.5 + vibX*0.4
-		iy := iconY - ih*0.5
-
-		icCol := colBrightCyan
-		if m.shredProgress >= 0.78 || m.shredEatAnim > 0 {
-			icCol = colCloseRed
-		}
-		icCol.A = uint8(235 * effAlpha)
-		rl.DrawRectangleRounded(rl.NewRectangle(ix, iy, iw, ih), 0.2, 4, icCol)
-		lineC := colInputBG
-		lineC.A = uint8(220 * effAlpha)
-		if ih > 6 {
-			rl.DrawLineEx(rl.NewVector2(ix+2.5, iy+ih*0.38), rl.NewVector2(ix+iw-2.5, iy+ih*0.38), 1.0, lineC)
-			rl.DrawLineEx(rl.NewVector2(ix+2.5, iy+ih*0.65), rl.NewVector2(ix+iw-3.5, iy+ih*0.65), 1.0, lineC)
-		}
-	}
-
-	slotW := float32(34)
+	bodyW := float32(42)
+	bodyH := float32(12)
+	bodyX := midX - bodyW*0.5 + vibX
+	bodyY := r.Y + r.Height - 24 + vibY
+	slotW := float32(30)
 	slotX := midX - slotW*0.5 + vibX
-	slotY := r.Y + r.Height - 10
-	slotC := ColMuted
-	if m.shredEatAnim > 0 || (m.shredDragging && m.shredProgress >= 0.78) {
-		slotC = colCloseRed
+	slotY := bodyY + 3.2
+
+	// Подсказка направляющими шевронами вниз, когда блок раскрыт, но файл ещё не тянут
+	if hasSel && !m.shredActive && !m.shredDragging && m.shredExpand > 0.55 {
+		chevA := (m.shredExpand - 0.55) / 0.45 * effAlpha
+		for k := 0; k < 2; k++ {
+			cyOff := float32(math.Mod(now*16.0+float64(k)*5.5, 11.0))
+			chy := r.Y + 23 + cyOff
+			if chy < bodyY-2 {
+				fade := float32(math.Sin(float64(cyOff/11.0)*math.Pi)) * chevA
+				cc := colBrightCyan
+				cc.A = uint8(165 * fade)
+				rl.DrawLineEx(rl.NewVector2(midX-4, chy-2), rl.NewVector2(midX, chy+1), 1.1, cc)
+				rl.DrawLineEx(rl.NewVector2(midX, chy+1), rl.NewVector2(midX+4, chy-2), 1.1, cc)
+			}
+		}
 	}
-	slotC.A = uint8(230 * effAlpha)
-	rl.DrawRectangleRounded(rl.NewRectangle(slotX, slotY, slotW, 6), 0.4, 4, slotC)
-	cutC := colInputBG
-	cutC.A = uint8(230 * effAlpha)
-	for k := 1; k <= 4; k++ {
-		kx := slotX + float32(k)*(slotW/5.0)
-		rl.DrawLineEx(rl.NewVector2(kx, slotY+1.5), rl.NewVector2(kx, slotY+5), 1.0, cutC)
+
+	// --- СЛОЙ 1: Задняя/верхняя грань корпуса шредера + тёмный горизонтальный разрез ---
+	topLipBG := color.RGBA{18, 42, 72, uint8(248 * effAlpha)}
+	bodyBrd := ColBorder
+	if hotZone {
+		bodyBrd = colBrightCyan
+	}
+	bodyBrd.A = uint8(235 * effAlpha)
+	rl.DrawRectangleRounded(rl.NewRectangle(bodyX, bodyY, bodyW, 6.2), 0.35, 4, topLipBG)
+	rl.DrawLineEx(rl.NewVector2(bodyX+2, bodyY), rl.NewVector2(bodyX+bodyW-2, bodyY), 1.0, bodyBrd)
+	rl.DrawRectangleRounded(rl.NewRectangle(slotX, slotY, slotW, 3.0), 0.5, 4, color.RGBA{2, 6, 14, uint8(255 * effAlpha)})
+
+	// --- СЛОЙ 2: Голубой документ, честно входящий внутрь горизонтального разреза ---
+	showDoc := (hasSel && !m.shredActive) || m.shredActive || m.shredCancelAnim > 0
+	if showDoc {
+		docW := float32(15)
+		docH := float32(15)
+		docX := midX - docW*0.5
+
+		startTop := r.Y + 5
+		endTop := slotY - docH*0.52
+		docY := startTop + (endTop-startTop)*m.shredProgress
+
+		if m.shredActive {
+			// Бесшовный старт из точки отпускания + плавное ускорение к концу + мелкая дрожь
+			eased := m.shredAnim*0.32 + m.shredAnim*m.shredAnim*0.68
+			stutter := float32(math.Sin(float64(m.shredAnim)*math.Pi*14.0)) * 0.014
+			feedP := clamp01f(eased + stutter)
+			startY := slotY + m.shredStartDocOff
+			targetY := slotY + 2.5
+			docY = startY + (targetY-startY)*feedP
+			docX += float32(math.Sin(now*115.0)) * 1.1
+		} else if m.shredCancelAnim > 0 {
+			bounce := float32(math.Sin(float64(m.shredCancelAnim)*math.Pi)) * 3.5
+			docY = startTop - bounce
+		} else if m.shredDragging && m.shredProgress >= 0.62 {
+			docX += float32(math.Sin(now*85.0)) * 0.7
+		}
+
+		// Обрезаем документ строго внутри горизонтальной прорези (до передней губы щели)
+		clipTop := r.Y + 1
+		if m.shredActive && m.shredExpand > 0.45 {
+			clipTop = r.Y + 20
+		}
+		clipH := (slotY + 1.8) - clipTop
+		if clipH > 2 {
+			uiBeginScissor(int32(r.X)+1, int32(clipTop), int32(r.Width)-2, int32(clipH))
+			docTopC := color.RGBA{140, 220, 255, uint8(245 * effAlpha)}
+			docBotC := color.RGBA{14, 155, 225, uint8(245 * effAlpha)}
+			rl.DrawRectangleGradientV(int32(docX), int32(docY), int32(docW), int32(docH), docTopC, docBotC)
+			rl.DrawRectangleLinesEx(
+				rl.NewRectangle(docX, docY, docW, docH),
+				1.0,
+				color.RGBA{186, 230, 253, uint8(220 * effAlpha)},
+			)
+
+			var docEntry ClipEntry
+			if m.shredActive {
+				docEntry = m.shredEntry
+			} else if hasSel {
+				docEntry = m.Clips[m.selectedClipIdx]
+			}
+			drawShredDocMiniIcon(docEntry, docX, docY, docW, docH, effAlpha)
+			rl.EndScissorMode()
+		}
+	}
+
+	// --- СЛОЙ 3: Передняя нижняя стенка корпуса, сияние щели, боковые ножи и голубые частицы ---
+	sideOffset := float32(0)
+	if m.shredActive {
+		sideOffset = 2.0 + float32(math.Sin(now*74.0))*3.4
+	} else if hotZone {
+		sideOffset = 1.6 + float32(math.Sin(now*44.0))*1.4
+	} else if hasSel && hover {
+		sideOffset = 1.6
+	}
+
+	jawW := float32(4.5)
+	jawH := float32(7.0)
+	jawY := bodyY + (bodyH-jawH)*0.5
+	leftJawX := bodyX - jawW - 2.0 - sideOffset
+	rightJawX := bodyX + bodyW + 2.0 + sideOffset
+
+	rodCol := ColBorder
+	rodCol.A = uint8(170 * effAlpha)
+	jawCol := colBrightCyan
+	jawCol.A = uint8(240 * effAlpha)
+
+	rl.DrawLineEx(rl.NewVector2(leftJawX+jawW, bodyY+bodyH*0.5), rl.NewVector2(bodyX, bodyY+bodyH*0.5), 1.4, rodCol)
+	rl.DrawLineEx(rl.NewVector2(bodyX+bodyW, bodyY+bodyH*0.5), rl.NewVector2(rightJawX, bodyY+bodyH*0.5), 1.4, rodCol)
+	rl.DrawRectangleRounded(rl.NewRectangle(leftJawX, jawY, jawW, jawH), 0.35, 4, jawCol)
+	rl.DrawRectangleRounded(rl.NewRectangle(rightJawX, jawY, jawW, jawH), 0.35, 4, jawCol)
+
+	// Передняя стенка шредера (перекрывает низ щели и создаёт глубину)
+	frontY := bodyY + 5.0
+	frontH := bodyH - 5.0
+	frontTopC := color.RGBA{18, 44, 76, uint8(250 * effAlpha)}
+	frontBotC := color.RGBA{9, 22, 42, uint8(250 * effAlpha)}
+	rl.DrawRectangleGradientV(int32(bodyX), int32(frontY), int32(bodyW), int32(frontH), frontTopC, frontBotC)
+	rl.DrawRectangleRoundedLinesEx(rl.NewRectangle(bodyX, bodyY, bodyW, bodyH), 0.30, 4, 1.0, bodyBrd)
+
+	// Циановый блик резака по нижней кромке прорези
+	slotGlow := color.RGBA{125, 211, 252, uint8(175 * effAlpha)}
+	if m.shredActive {
+		slotGlow.A = uint8((190 + 60*math.Sin(now*38.0)) * float64(alphaMul))
+	}
+	rl.DrawLineEx(rl.NewVector2(slotX+1, slotY+2.0), rl.NewVector2(slotX+slotW-1, slotY+2.0), 1.1, slotGlow)
+
+	// Быстро бегающие влево-вправо голубые зубцы
+	toothShift := float32(0)
+	if m.shredActive {
+		toothShift = float32(math.Sin(now*90.0)) * 3.0
+	} else if hotZone {
+		toothShift = float32(math.Sin(now*50.0)) * 1.2
+	}
+	toothCol := colBrightCyan
+	if m.shredActive {
+		toothCol = color.RGBA{186, 230, 253, 255}
+	}
+	toothCol.A = uint8(225 * effAlpha)
+	teethY := bodyY + 8.6
+	for k := 0; k < 5; k++ {
+		tx := slotX + 3.5 + float32(k)*5.6 + toothShift
+		if tx >= bodyX+2 && tx <= bodyX+bodyW-3.5 {
+			rl.DrawLineEx(rl.NewVector2(tx, teethY), rl.NewVector2(tx+1.8, teethY), 1.6, toothCol)
+		}
+	}
+
+	// Голубые частицы, вылетающие снизу и плавно растворяющиеся
+	for _, p := range m.shredParticles {
+		ratio := clamp01f(p.life / p.maxLife)
+		c := p.col
+		c.A = uint8(240 * ratio * alphaMul)
+		rl.DrawRectangleV(rl.NewVector2(r.X+p.x, r.Y+r.Height+p.y), rl.NewVector2(p.w, p.h), c)
+	}
+
+	// Подпись внизу контейнера (скрывается, пока сыпятся частицы)
+	if !m.shredActive && len(m.shredParticles) == 0 {
+		lbl := ""
+		lblCol := ColBorder
+		switch {
+		case m.shredDragging && m.shredProgress >= 0.62:
+			lbl = "ОТПУСТИ!"
+			lblCol = colShredAmberBright
+		case hasSel && hover:
+			_, willRecycle, _ := shredEntryInfo(m.Clips[m.selectedClipIdx])
+			if willRecycle {
+				lbl = "В КОРЗИНУ"
+				lblCol = colShredAmber
+			} else {
+				lbl = "УБРАТЬ"
+				lblCol = colBrightCyan
+			}
+		case hasSel:
+			lbl = "УДАЛИТЬ"
+			lblCol = ColBorder
+		}
+		if lbl != "" {
+			fs := float32(7.4)
+			tw := rl.MeasureTextEx(m.Font, lbl, fs, 0.3).X
+			lblCol.A = uint8(230 * effAlpha)
+			rl.DrawTextEx(m.Font, lbl, rl.NewVector2(midX-tw*0.5, r.Y+r.Height-10), fs, 0.3, lblCol)
+		}
 	}
 }
 
