@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"osm/storage"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 )
@@ -130,20 +133,31 @@ type memorySaveData struct {
 	ShareBoardToAI *bool    `json:"share_board_to_ai,omitempty"`
 }
 
-type MemoryModule struct {
-	Font  rl.Font
-	Chat  *InvasiveChat
-	Facts []string
+type memDisplayItem struct {
+	isPlan   bool
+	factIdx  int
+	factText string
+	plan     storage.PlanItem
+}
 
+type MemoryModule struct {
+	Font     rl.Font
+	Chat     *InvasiveChat
+	Facts    []string
+	Plans    *storage.PlanStore
+	Weather  *storage.WeatherService
+	Calendar *CalendarModule
+
+	CalendarOpen   bool
 	SharePinsToAI  bool
 	ShareBoardToAI bool
 
-	Input        *TextInput
-	focused      bool
-	Scroll       ListScrollbar
-	rowMenu      RowActionMenu
-	confirmClear bool
-	confirmUntil float64
+	SearchInput   *TextInput
+	searchFocused bool
+	Input         *TextInput
+	focused       bool
+	Scroll        ListScrollbar
+	rowMenu       RowActionMenu
 
 	statusText  string
 	statusUntil float64
@@ -153,16 +167,32 @@ type MemoryModule struct {
 	OnMemoryChanged func()
 	OnSendToPins    func(fact string) bool
 	HasInPins       func(fact string) bool
+	Actions         *ActionBus
 }
 
 func NewMemoryModule(font rl.Font, sharedChat *InvasiveChat) *MemoryModule {
+	plans := storage.NewPlanStore()
+	weather := storage.NewWeatherService()
 	m := &MemoryModule{
 		Font:           font,
 		Chat:           sharedChat,
+		Plans:          plans,
+		Weather:        weather,
 		SharePinsToAI:  true,
 		ShareBoardToAI: true,
+		SearchInput:    NewTextInput(),
 		Input:          NewTextInput(),
 		savePath:       resolveOSMDataPath("memory_facts.json"),
+	}
+	m.Calendar = NewCalendarModule(font, plans, weather)
+	m.Calendar.OnBackToMemory = func() {
+		m.Calendar.Unfocus()
+		m.CalendarOpen = false
+	}
+	m.Calendar.OnPlansChanged = func() {
+		if m.OnMemoryChanged != nil {
+			m.OnMemoryChanged()
+		}
 	}
 	m.load()
 	return m
@@ -173,13 +203,11 @@ func (m *MemoryModule) load() {
 	if err != nil {
 		return
 	}
-	// 1. Старый формат: простой JSON-массив строк
 	var legacy []string
 	if err := json.Unmarshal(raw, &legacy); err == nil {
 		m.Facts = legacy
 		return
 	}
-	// 2. Новый формат: факты + флаги контекста ИИ
 	var data memorySaveData
 	if err := json.Unmarshal(raw, &data); err == nil {
 		m.Facts = data.Facts
@@ -208,7 +236,6 @@ func (m *MemoryModule) save() {
 	}
 }
 
-
 func (m *MemoryModule) setStatus(msg string, sec float64) {
 	m.statusText = msg
 	m.statusUntil = rl.GetTime() + sec
@@ -217,29 +244,60 @@ func (m *MemoryModule) setStatus(msg string, sec float64) {
 func (m *MemoryModule) Unfocus() {
 	m.rowMenu.Close()
 	m.focused = false
+	m.searchFocused = false
 	m.Scroll.Dragging = false
-	m.confirmClear = false
+	m.Calendar.Unfocus()
+}
+
+func (m *MemoryModule) HandleEscape() bool {
+	if m.CalendarOpen {
+		if m.Calendar.HandleEscape() {
+			return true
+		}
+		m.Calendar.Unfocus()
+		m.CalendarOpen = false
+		return true
+	}
+	if m.searchFocused || strings.TrimSpace(m.SearchInput.String()) != "" {
+		m.searchFocused = false
+		m.SearchInput.Clear()
+		return true
+	}
+	return false
 }
 
 func (m *MemoryModule) IsInteracting() bool {
-	return m.Scroll.Dragging || m.Input.IsDragging()
+	if m.CalendarOpen {
+		return m.Calendar.IsInteracting()
+	}
+	return m.Scroll.Dragging || m.Input.IsDragging() || m.SearchInput.IsDragging()
 }
 
 func (m *MemoryModule) Count() int {
 	return len(m.Facts)
 }
 
-// BuildMemoryPrompt формирует блок долгосрочной памяти для системного промпта ИИ (Этап 4)
+func (m *MemoryModule) ChatStats() (msgCount int, tokens int) {
+	return len(m.Chat.History), m.estimateTokens()
+}
+
 func (m *MemoryModule) BuildMemoryPrompt() string {
-	if len(m.Facts) == 0 {
-		return ""
-	}
 	var b strings.Builder
-	b.WriteString("Закреплённые факты о пользователе (долгосрочная память):\n")
-	for _, f := range m.Facts {
-		b.WriteString("- ")
-		b.WriteString(f)
-		b.WriteByte('\n')
+	if len(m.Facts) > 0 {
+		b.WriteString("Закреплённые факты о пользователе (долгосрочная память):\n")
+		for _, f := range m.Facts {
+			b.WriteString("- ")
+			b.WriteString(f)
+			b.WriteByte('\n')
+		}
+	}
+	if m.Plans != nil {
+		if planTxt := m.Plans.BuildPromptSummary(time.Now()); planTxt != "" {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(planTxt)
+		}
 	}
 	return b.String()
 }
@@ -272,7 +330,6 @@ func (m *MemoryModule) addFactFromInput() {
 	}
 }
 
-// AddFactAuto сохраняет факт из тега [[MEM: ...]] от ИИ без дубликатов
 func (m *MemoryModule) AddFactAuto(fact string) bool {
 	fact = strings.TrimSpace(fact)
 	if fact == "" {
@@ -306,7 +363,6 @@ func (m *MemoryModule) HasFact(fact string) bool {
 	return false
 }
 
-// AddFactFromPin добавляет заметку из Пинов в долгосрочную память без дубликатов
 func (m *MemoryModule) AddFactFromPin(fact string) bool {
 	fact = strings.TrimSpace(fact)
 	if fact == "" || m.HasFact(fact) {
@@ -321,6 +377,28 @@ func (m *MemoryModule) AddFactFromPin(fact string) bool {
 	return true
 }
 
+func (m *MemoryModule) displayItems() (items []memDisplayItem, searching bool) {
+	q := strings.ToLower(strings.TrimSpace(m.SearchInput.String()))
+	if q == "" {
+		items = make([]memDisplayItem, len(m.Facts))
+		for i, f := range m.Facts {
+			items[i] = memDisplayItem{factIdx: i, factText: f}
+		}
+		return items, false
+	}
+	for i, f := range m.Facts {
+		if strings.Contains(strings.ToLower(f), q) {
+			items = append(items, memDisplayItem{factIdx: i, factText: f})
+		}
+	}
+	if m.Plans != nil {
+		for _, p := range m.Plans.Search(q) {
+			items = append(items, memDisplayItem{isPlan: true, plan: p})
+		}
+	}
+	return items, true
+}
+
 // --- Геометрия ---
 
 const (
@@ -328,11 +406,11 @@ const (
 	memRowGap = float32(4)
 )
 
-func (m *MemoryModule) ctxBoxRect(cx, cy float32) rl.Rectangle {
-	return rl.NewRectangle(cx-114, cy-110, 152, 25)
+func (m *MemoryModule) calendarBtnRect(cx, cy float32) rl.Rectangle {
+	return rl.NewRectangle(cx-118, cy-112, 120, 23)
 }
-func (m *MemoryModule) clearBtnRect(cx, cy float32) rl.Rectangle {
-	return rl.NewRectangle(cx+42, cy-110, 72, 25)
+func (m *MemoryModule) searchBoxRect(cx, cy float32) rl.Rectangle {
+	return rl.NewRectangle(cx+6, cy-112, 112, 23)
 }
 func (m *MemoryModule) listViewportRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx-124, cy-62, 240, 140)
@@ -346,12 +424,6 @@ func (m *MemoryModule) inputBoxRect(cx, cy float32) rl.Rectangle {
 func (m *MemoryModule) addBtnRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx+82, cy+84, 26, 25)
 }
-func (m *MemoryModule) delBtnRect(row rl.Rectangle) rl.Rectangle {
-	return rl.NewRectangle(row.X+row.Width-24, row.Y+3, 20, 19)
-}
-func (m *MemoryModule) pinBtnRect(row rl.Rectangle) rl.Rectangle {
-	return rl.NewRectangle(row.X+row.Width-47, row.Y+3, 20, 19)
-}
 func (m *MemoryModule) pinsCtxBtnRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx+14, cy-82, 48, 17)
 }
@@ -359,18 +431,20 @@ func (m *MemoryModule) boardCtxBtnRect(cx, cy float32) rl.Rectangle {
 	return rl.NewRectangle(cx+66, cy-82, 50, 17)
 }
 
-func (m *MemoryModule) totalListH() float32 {
-	if len(m.Facts) == 0 {
+func (m *MemoryModule) totalListH(count int) float32 {
+	if count == 0 {
 		return 0
 	}
-	return float32(len(m.Facts))*memRowH + float32(len(m.Facts)-1)*memRowGap
+	return float32(count)*memRowH + float32(count-1)*memRowGap
 }
 
 func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
-	m.rowMenu.Step(len(m.Facts))
-	if m.confirmClear && rl.GetTime() > m.confirmUntil {
-		m.confirmClear = false
+	if m.CalendarOpen {
+		return m.Calendar.Update(cx, cy)
 	}
+
+	items, _ := m.displayItems()
+	m.rowMenu.Step(len(items))
 
 	mouse := uiMousePos()
 	vp := m.listViewportRect(cx, cy)
@@ -378,26 +452,98 @@ func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
 	inList := rl.CheckCollisionPointRec(mouse, vp) ||
 		rl.CheckCollisionPointRec(mouse, rl.NewRectangle(track.X-6, track.Y, track.Width+12, track.Height))
 
-	if m.Scroll.Update(track, vp.Height, m.totalListH(), inList) {
+	if m.Scroll.Update(track, vp.Height, m.totalListH(len(items)), inList) {
+		return true
+	}
+
+	searchR := m.searchBoxRect(cx, cy)
+	hasQuery := strings.TrimSpace(m.SearchInput.String()) != ""
+	searchClrR := rl.NewRectangle(searchR.X+searchR.Width-18, searchR.Y+3, 15, 17)
+	searchInR := rl.NewRectangle(searchR.X+4, searchR.Y+2, searchR.Width-8, searchR.Height-4)
+	if hasQuery {
+		searchInR.Width -= 16
+	}
+
+	if !(hasQuery && rl.CheckCollisionPointRec(mouse, searchClrR)) && m.SearchInput.HandleMouse(searchInR, m.Font, 9.6) {
+		m.searchFocused = true
+		m.focused = false
 		return true
 	}
 
 	inBox := m.inputBoxRect(cx, cy)
 	if m.Input.HandleMouse(inBox, m.Font, 11.5) {
 		m.focused = true
-		m.confirmClear = false
+		m.searchFocused = false
 		return true
 	}
 
 	if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
 		switch {
+		case rl.CheckCollisionPointRec(mouse, m.calendarBtnRect(cx, cy)):
+			m.Unfocus()
+			m.CalendarOpen = true
+			if m.Weather != nil {
+				m.Weather.RefreshAsync(CurrentAppSettings().Calendar.WeatherCity, false)
+			}
+			m.Actions.Record("nav.calendar", "", "Открыть: Календарь планов", true)
+			return true
+
+		case hasQuery && rl.CheckCollisionPointRec(mouse, searchClrR):
+			m.SearchInput.Clear()
+			m.searchFocused = false
+			m.Scroll.Offset = 0
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, searchR):
+			m.searchFocused = true
+			m.focused = false
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.pinsCtxBtnRect(cx, cy)):
+			m.SharePinsToAI = !m.SharePinsToAI
+			m.save()
+			m.Actions.Record("mem.toggle_pins_ctx", "", "Контекст ИИ: Пины вкл/выкл", false)
+			if m.SharePinsToAI {
+				m.setStatus("Контекст ИИ: Пины ВКЛ", 1.8)
+			} else {
+				m.setStatus("Контекст ИИ: Пины ВЫКЛ", 1.8)
+			}
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.boardCtxBtnRect(cx, cy)):
+			m.ShareBoardToAI = !m.ShareBoardToAI
+			m.save()
+			m.Actions.Record("mem.toggle_board_ctx", "", "Контекст ИИ: Доска вкл/выкл", false)
+			if m.ShareBoardToAI {
+				m.setStatus("Контекст ИИ: Доска ВКЛ", 1.8)
+			} else {
+				m.setStatus("Контекст ИИ: Доска ВЫКЛ", 1.8)
+			}
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, m.addBtnRect(cx, cy)):
+			m.addFactFromInput()
+			m.focused = true
+			return true
+
+		case rl.CheckCollisionPointRec(mouse, inBox):
+			m.focused = true
+			m.searchFocused = false
+			return true
+
 		case rl.CheckCollisionPointRec(mouse, vp):
 			m.focused = false
-			m.confirmClear = false
+			m.searchFocused = false
 			y := vp.Y - m.Scroll.Offset
-			for i := range m.Facts {
+			for i, it := range items {
 				row := rl.NewRectangle(vp.X, y, vp.Width, memRowH)
 				if rl.CheckCollisionPointRec(mouse, row) {
+					if it.isPlan {
+						m.rowMenu.Close()
+						m.Calendar.OpenDate(it.plan.Date, it.plan.Minute)
+						m.CalendarOpen = true
+						return true
+					}
 					kebab := m.rowMenu.KebabRect(row, 19)
 					if rl.CheckCollisionPointRec(mouse, kebab) {
 						m.rowMenu.Toggle(i)
@@ -409,7 +555,7 @@ func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
 						if rl.CheckCollisionPointRec(mouse, pinR) {
 							m.rowMenu.Close()
 							if m.OnSendToPins != nil {
-								if m.OnSendToPins(m.Facts[i]) {
+								if m.OnSendToPins(it.factText) {
 									m.setStatus("Факт отправлен в Пины", 2.0)
 								} else {
 									m.setStatus("Уже есть в Пинах", 1.8)
@@ -418,12 +564,15 @@ func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
 							return true
 						}
 						if rl.CheckCollisionPointRec(mouse, delR) {
-							m.Facts = append(m.Facts[:i], m.Facts[i+1:]...)
-							m.rowMenu.Close()
-							m.save()
-							m.setStatus("Факт удалён", 1.8)
-							if m.OnMemoryChanged != nil {
-								m.OnMemoryChanged()
+							idx := it.factIdx
+							if idx >= 0 && idx < len(m.Facts) {
+								m.Facts = append(m.Facts[:idx], m.Facts[idx+1:]...)
+								m.rowMenu.Close()
+								m.save()
+								m.setStatus("Факт удалён", 1.8)
+								if m.OnMemoryChanged != nil {
+									m.OnMemoryChanged()
+								}
 							}
 							return true
 						}
@@ -441,12 +590,14 @@ func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
 
 		default:
 			m.focused = false
-			m.confirmClear = false
+			m.searchFocused = false
 			m.rowMenu.Close()
 		}
 	}
 
-	if m.Input.UpdateKeyboard(m.focused) {
+	if m.searchFocused {
+		_ = m.SearchInput.UpdateKeyboard(true)
+	} else if m.Input.UpdateKeyboard(m.focused) {
 		m.addFactFromInput()
 	}
 
@@ -454,7 +605,13 @@ func (m *MemoryModule) Update(cx, cy float32) (consumed bool) {
 }
 
 func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
+	if m.CalendarOpen {
+		m.Calendar.Draw(cx, cy, alphaMul)
+		return
+	}
+
 	mouse := uiMousePos()
+	items, searching := m.displayItems()
 
 	// 1. Заголовок
 	title := "ПАМЯТЬ • КОНТЕКСТ"
@@ -463,44 +620,46 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	cTitle.A = uint8(255 * alphaMul)
 	rl.DrawTextEx(m.Font, title, rl.NewVector2(cx-tw/2, cy-136), 12.5, 0.5, cTitle)
 
-	// 2. Индикатор контекста и кнопка «Новый диалог»
-	ctxBox := m.ctxBoxRect(cx, cy)
-	tokens := m.estimateTokens()
-	const softCap = 8000.0
-	perc := clampValF(float64(tokens)/softCap*100.0, 0, 100)
-
-	bgCtx := colInputBG
-	bgCtx.A = uint8(255 * alphaMul)
-	rl.DrawRectangleRounded(ctxBox, 0.3, 6, bgCtx)
-
-	ctxBorder := ColBorder
-	if perc >= 80 {
-		ctxBorder = colCloseRed
+	// 2. Кнопка «КАЛЕНДАРЬ ПЛАНОВ» + единая строка поиска по памяти и планам
+	calBtn := m.calendarBtnRect(cx, cy)
+	todayCnt := 0
+	if m.Plans != nil {
+		todayCnt = m.Plans.ActiveCountForDate(time.Now().Format("2006-01-02"))
 	}
-	ctxBorder.A = uint8(220 * alphaMul)
-	rl.DrawRectangleRoundedLinesEx(ctxBox, 0.3, 6, 1, ctxBorder)
-
-	ctxLbl := fmt.Sprintf("ЧАТ: %d • ~%d ТОК.", len(m.Chat.History), tokens)
-	cTxt := ColText
-	cTxt.A = uint8(235 * alphaMul)
-	rl.DrawTextEx(m.Font, ctxLbl, rl.NewVector2(ctxBox.X+7, ctxBox.Y+4), 9.5, 0.5, cTxt)
-
-	barTrack := rl.NewRectangle(ctxBox.X+7, ctxBox.Y+ctxBox.Height-7, ctxBox.Width-14, 3.5)
-	cTr := ColLine
-	cTr.A = uint8(180 * alphaMul)
-	rl.DrawRectangleRounded(barTrack, 0.8, 4, cTr)
-	if w := barTrack.Width * clamp01f(float32(perc/100.0)); w > 1 {
-		rl.DrawRectangleRounded(rl.NewRectangle(barTrack.X, barTrack.Y, w, barTrack.Height), 0.8, 4, ctxBorder)
+	calLbl := "КАЛЕНДАРЬ ПЛАНОВ"
+	if todayCnt > 0 {
+		calLbl = fmt.Sprintf("КАЛЕНДАРЬ (%d)", todayCnt)
 	}
+	drawHubBtn(m.Font, calBtn, calLbl, 8.2, todayCnt > 0, false, mouse, alphaMul)
 
-	clearLbl := "НОВЫЙ ЧАТ"
-	if m.confirmClear {
-		clearLbl = "ТОЧНО?"
+	searchR := m.searchBoxRect(cx, cy)
+	sBG := colInputBG
+	sBG.A = uint8(245 * alphaMul)
+	sBrd := ColBorder
+	if m.searchFocused {
+		sBrd = colBrightCyan
 	}
-	drawHubBtn(m.Font, m.clearBtnRect(cx, cy), clearLbl, 9.5, false, m.confirmClear, mouse, alphaMul)
+	sBrd.A = uint8(230 * alphaMul)
+	rl.DrawRectangleRounded(searchR, 0.3, 6, sBG)
+	rl.DrawRectangleRoundedLinesEx(searchR, 0.3, 6, 1, sBrd)
+
+	hasQuery := strings.TrimSpace(m.SearchInput.String()) != ""
+	searchClrR := rl.NewRectangle(searchR.X+searchR.Width-18, searchR.Y+3, 15, 17)
+	searchInR := rl.NewRectangle(searchR.X+5, searchR.Y+2, searchR.Width-10, searchR.Height-4)
+	if hasQuery {
+		searchInR.Width -= 16
+	}
+	m.SearchInput.Draw(searchInR, m.Font, 9.6, "Поиск...", m.searchFocused, alphaMul)
+	if hasQuery {
+		clrHot := rl.CheckCollisionPointRec(mouse, searchClrR)
+		drawHubBtn(m.Font, searchClrR, "×", 9.0, false, clrHot, mouse, alphaMul)
+	}
 
 	// 3. Подзаголовок списка + тумблеры доступа ИИ к Пинам и Доске
 	sub := fmt.Sprintf("ФАКТЫ (%d)", len(m.Facts))
+	if searching {
+		sub = fmt.Sprintf("НАЙДЕНО (%d)", len(items))
+	}
 	cSub := ColMuted
 	cSub.A = uint8(220 * alphaMul)
 	rl.DrawTextEx(m.Font, sub, rl.NewVector2(cx-118, cy-78), 10, 0.5, cSub)
@@ -512,13 +671,18 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	drawHubBtn(m.Font, boardCtxBtn, "ДОСКА", 8.8, m.ShareBoardToAI, false, mouse, alphaMul)
 
 	hoveredHint := ""
-	if rl.CheckCollisionPointRec(mouse, pinsCtxBtn) {
+	switch {
+	case rl.CheckCollisionPointRec(mouse, calBtn):
+		hoveredHint = "Открыть календарь планов и напоминаний"
+	case rl.CheckCollisionPointRec(mouse, searchR):
+		hoveredHint = "Поиск сразу по фактам памяти и планам"
+	case rl.CheckCollisionPointRec(mouse, pinsCtxBtn):
 		if m.SharePinsToAI {
 			hoveredHint = "Контекст ИИ: Пины включены"
 		} else {
 			hoveredHint = "Контекст ИИ: Пины скрыты"
 		}
-	} else if rl.CheckCollisionPointRec(mouse, boardCtxBtn) {
+	case rl.CheckCollisionPointRec(mouse, boardCtxBtn):
 		if m.ShareBoardToAI {
 			hoveredHint = "Контекст ИИ: Доска включена"
 		} else {
@@ -526,14 +690,18 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 		}
 	}
 
-	// 4. Список фактов
+	// 4. Список фактов (и найденных планов при поиске)
 	vp := m.listViewportRect(cx, cy)
 	hoveredFact := ""
 
 	uiBeginScissor(int32(vp.X)-1, int32(vp.Y)-1, int32(vp.Width)+2, int32(vp.Height)+2)
-	if len(m.Facts) == 0 {
+	if len(items) == 0 {
 		empty1 := "Память пока пуста"
 		empty2 := "Запишите факт ниже — ОСМ учтёт его"
+		if searching {
+			empty1 = "Ничего не найдено"
+			empty2 = "Попробуйте другой запрос"
+		}
 		w1 := rl.MeasureTextEx(m.Font, empty1, 11.5, 0.5).X
 		w2 := rl.MeasureTextEx(m.Font, empty2, 10, 0.5).X
 		cE := ColMuted
@@ -543,21 +711,22 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	} else {
 		inVP := rl.CheckCollisionPointRec(mouse, vp)
 		y := vp.Y - m.Scroll.Offset
-		for i, fact := range m.Facts {
+		for i, it := range items {
 			row := rl.NewRectangle(vp.X, y, vp.Width, memRowH)
 			if row.Y+row.Height >= vp.Y-2 && row.Y <= vp.Y+vp.Height+2 {
 				hover := inVP && rl.CheckCollisionPointRec(mouse, row)
-				if hover {
-					hoveredFact = fact
-				}
-
 				rBG := colInputBG
 				rBorder := ColLine
 				bA := float32(165)
+				planBase, planBright := calendarPlanAccent()
+				if it.isPlan {
+					rBorder = planBase
+					bA = 195
+				}
 				if hover {
 					rBG = colSatHover
 					rBorder = ColBorder
-					bA = 200
+					bA = 215
 				}
 				rBG.A = uint8(float32(rBG.A) * alphaMul)
 				rBorder.A = uint8(bA * alphaMul)
@@ -565,49 +734,77 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 				rl.DrawRectangleRounded(row, 0.3, 6, rBG)
 				rl.DrawRectangleRoundedLinesEx(row, 0.3, 6, 1, rBorder)
 
-				idxCol := ColBorder
-				idxCol.A = uint8(220 * alphaMul)
-				rl.DrawTextEx(m.Font, fmt.Sprintf("%d.", i+1), rl.NewVector2(row.X+7, row.Y+6.5), 10, 0.5, idxCol)
+				if it.isPlan {
+					dateShort := it.plan.Date
+					if len(dateShort) == 10 {
+						dateShort = dateShort[8:10] + "." + dateShort[5:7]
+					}
+					badge := fmt.Sprintf("[%s %s]", dateShort, it.plan.TimeString())
+					cB := planBright
+					cB.A = uint8(240 * alphaMul)
+					rl.DrawTextEx(m.Font, badge, rl.NewVector2(row.X+6, row.Y+7), 8.8, 0.25, cB)
+					bw := rl.MeasureTextEx(m.Font, badge+" ", 8.8, 0.25).X
 
-				txtCol := ColText
-				txtCol.A = uint8(235 * alphaMul)
-				fitFact := truncateToWidth(m.Font, fact, 10.5, 0.5, row.Width-50)
-				rl.DrawTextEx(m.Font, fitFact, rl.NewVector2(row.X+24, row.Y+6.5), 10.5, 0.5, txtCol)
+					txtCol := ColText
+					if it.plan.Done {
+						txtCol = ColMuted
+					}
+					txtCol.A = uint8(235 * alphaMul)
+					cleanP := strings.ReplaceAll(it.plan.Text, "\n", " ")
+					fitP := truncateToWidth(m.Font, cleanP, 9.8, 0.35, row.Width-bw-12)
+					rl.DrawTextEx(m.Font, fitP, rl.NewVector2(row.X+6+bw, row.Y+6.5), 9.8, 0.35, txtCol)
+					if hover {
+						hoveredFact = fmt.Sprintf("План %s %s: %s (клик — открыть)", dateShort, it.plan.TimeString(), cleanP)
+					}
+				} else {
+					fact := it.factText
+					if hover {
+						hoveredFact = fact
+					}
+					idxCol := ColBorder
+					idxCol.A = uint8(220 * alphaMul)
+					rl.DrawTextEx(m.Font, fmt.Sprintf("%d.", it.factIdx+1), rl.NewVector2(row.X+7, row.Y+6.5), 10, 0.5, idxCol)
 
-				kebab := m.rowMenu.KebabRect(row, 19)
-				open := m.rowMenu.IsOpen(i)
-				inPins := m.HasInPins != nil && m.HasInPins(fact)
+					txtCol := ColText
+					txtCol.A = uint8(235 * alphaMul)
+					fitFact := truncateToWidth(m.Font, fact, 10.5, 0.5, row.Width-50)
+					rl.DrawTextEx(m.Font, fitFact, rl.NewVector2(row.X+24, row.Y+6.5), 10.5, 0.5, txtCol)
 
-				if open {
-					ease := easeOutCubic(m.rowMenu.Anim)
-					drawRowActionPanel(m.rowMenu.PanelRect(kebab, 2, 20, 3, ease), alphaMul*clamp01f(ease*2))
-					if ease > 0.12 {
-						btnA := alphaMul * clamp01f((ease-0.12)/0.55)
-						pinRect := m.rowMenu.AnimSlotRect(kebab, 2, 0, 20, 3, ease)
-						delRect := m.rowMenu.AnimSlotRect(kebab, 2, 1, 20, 3, ease)
-						drawHubBtn(m.Font, pinRect, "П", 9.5, inPins, false, mouse, btnA)
-						drawHubBtn(m.Font, delRect, "X", 9.5, false, false, mouse, btnA)
+					kebab := m.rowMenu.KebabRect(row, 19)
+					open := m.rowMenu.IsOpen(i)
+					inPins := m.HasInPins != nil && m.HasInPins(fact)
 
-						if hover {
-							if rl.CheckCollisionPointRec(mouse, pinRect) {
-								if inPins {
-									hoveredHint = "Уже есть в Пинах"
-								} else {
-									hoveredHint = "Отправить факт в Пины"
+					if open {
+						ease := easeOutCubic(m.rowMenu.Anim)
+						drawRowActionPanel(m.rowMenu.PanelRect(kebab, 2, 20, 3, ease), alphaMul*clamp01f(ease*2))
+						if ease > 0.12 {
+							btnA := alphaMul * clamp01f((ease-0.12)/0.55)
+							pinRect := m.rowMenu.AnimSlotRect(kebab, 2, 0, 20, 3, ease)
+							delRect := m.rowMenu.AnimSlotRect(kebab, 2, 1, 20, 3, ease)
+							drawHubBtn(m.Font, pinRect, "П", 9.5, inPins, false, mouse, btnA)
+							drawHubBtn(m.Font, delRect, "X", 9.5, false, rl.CheckCollisionPointRec(mouse, delRect), mouse, btnA)
+
+							if hover {
+								if rl.CheckCollisionPointRec(mouse, pinRect) {
+									if inPins {
+										hoveredHint = "Уже есть в Пинах"
+									} else {
+										hoveredHint = "Отправить факт в Пины"
+									}
+								} else if rl.CheckCollisionPointRec(mouse, delRect) {
+									hoveredHint = "Удалить факт из Памяти"
 								}
-							} else if rl.CheckCollisionPointRec(mouse, delRect) {
-								hoveredHint = "Удалить факт из Памяти"
 							}
 						}
 					}
-				}
 
-				drawKebabBtn(kebab, open, inPins, mouse, alphaMul)
-				if hover && rl.CheckCollisionPointRec(mouse, kebab) {
-					if open {
-						hoveredHint = "Свернуть действия"
-					} else {
-						hoveredHint = "Действия: в Пины / удалить"
+					drawKebabBtn(kebab, open, inPins, mouse, alphaMul)
+					if hover && rl.CheckCollisionPointRec(mouse, kebab) {
+						if open {
+							hoveredHint = "Свернуть действия"
+						} else {
+							hoveredHint = "Действия: в Пины / удалить"
+						}
 					}
 				}
 			}
@@ -616,7 +813,7 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	}
 	rl.EndScissorMode()
 
-	m.Scroll.Draw(m.scrollTrackRect(cx, cy), vp.Height, m.totalListH(), alphaMul)
+	m.Scroll.Draw(m.scrollTrackRect(cx, cy), vp.Height, m.totalListH(len(items)), alphaMul)
 
 	// 5. Поле ввода нового факта + кнопка «+»
 	inBox := m.inputBoxRect(cx, cy)
@@ -634,7 +831,7 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	drawHubBtn(m.Font, m.addBtnRect(cx, cy), "+", 13, false, false, mouse, alphaMul)
 
 	// 6. Нижняя строка статуса
-	status := "Факты сохраняются автоматически"
+	status := "Факты и планы сохраняются автоматически"
 	cSt := ColMuted
 	switch {
 	case rl.GetTime() < m.statusUntil && m.statusText != "":
@@ -649,7 +846,6 @@ func (m *MemoryModule) Draw(cx, cy float32, alphaMul float32) {
 	}
 	drawHubStatus(m.Font, cx, cy+115, status, cSt, alphaMul)
 }
-
 
 // drawHubBtn — компактная кнопка в единой стилистике хаба
 func drawHubBtn(font rl.Font, rect rl.Rectangle, label string, fontSize float32, active, danger bool, mouse rl.Vector2, alphaMul float32) {

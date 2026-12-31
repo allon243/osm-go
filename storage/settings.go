@@ -225,6 +225,19 @@ func DefaultHotkeyPresets() HotkeyPresets {
 	}
 }
 
+type ActionStep struct {
+	ID    string `json:"id"`
+	Param string `json:"p,omitempty"`
+	Label string `json:"l,omitempty"`
+}
+
+type CustomHotkey struct {
+	ID    string       `json:"id"`
+	Name  string       `json:"n"`
+	Combo string       `json:"c"`
+	Steps []ActionStep `json:"s"`
+}
+
 type HotkeySettings struct {
 	Enabled        bool              `json:"en"`
 	QuickChat      string            `json:"qc"`
@@ -238,10 +251,38 @@ type HotkeySettings struct {
 	ToggleSleep    string            `json:"ts"`
 	Labels         map[string]string `json:"lb,omitempty"`
 	Presets        HotkeyPresets     `json:"pr"`
+	Custom         []CustomHotkey    `json:"cu,omitempty"`
 }
 
 type ShredderSettings struct {
 	RecycleAllFiles bool `json:"ra"` // false = только файлы ОСМ, true = любые файлы из списка
+}
+
+type CalendarSettings struct {
+	Initialized bool    `json:"init,omitempty"`
+	DiskInertia float32 `json:"in"`           // 0.0 (резкая остановка) .. 1.0 (долгий накат)
+	WeatherCity string  `json:"wc,omitempty"` // Пусто = автоопределение по IP
+}
+
+func DefaultCalendarSettings() CalendarSettings {
+	return CalendarSettings{
+		Initialized: true,
+		DiskInertia: 0.65,
+		WeatherCity: "",
+	}
+}
+
+func (c *CalendarSettings) Normalize() {
+	if !c.Initialized {
+		*c = DefaultCalendarSettings()
+		return
+	}
+	if c.DiskInertia < 0 {
+		c.DiskInertia = 0
+	} else if c.DiskInertia > 1 {
+		c.DiskInertia = 1
+	}
+	c.WeatherCity = strings.TrimSpace(c.WeatherCity)
 }
 
 // AppSettings — единый файл настроек ОСМ (config/settings.json).
@@ -253,6 +294,7 @@ type AppSettings struct {
 	Avatar       AvatarSettings   `json:"avatar"`
 	Hotkeys      HotkeySettings   `json:"hotkeys"`
 	Shredder     ShredderSettings `json:"shredder"`
+	Calendar     CalendarSettings `json:"calendar"`
 	CustomStyles []CustomStyle    `json:"custom_styles,omitempty"`
 }
 
@@ -438,6 +480,7 @@ func DefaultAppSettings() AppSettings {
 		Shredder: ShredderSettings{
 			RecycleAllFiles: false,
 		},
+		Calendar: DefaultCalendarSettings(),
 	}
 }
 
@@ -516,6 +559,50 @@ func (h *HotkeySettings) Normalize() {
 	if h.Presets.ShotFullAction < 0 || h.Presets.ShotFullAction > 3 {
 		h.Presets.ShotFullAction = 1
 	}
+
+	if len(h.Custom) > 0 {
+		clean := h.Custom[:0]
+		for i, c := range h.Custom {
+			if len(c.Steps) == 0 {
+				continue
+			}
+			c.ID = strings.TrimSpace(c.ID)
+			if c.ID == "" {
+				c.ID = fmt.Sprintf("hk%d", i+1)
+			}
+			c.Name = strings.TrimSpace(c.Name)
+			if c.Name == "" {
+				c.Name = c.Steps[len(c.Steps)-1].Label
+				if c.Name == "" {
+					c.Name = "Хоткей " + strconv.Itoa(i+1)
+				}
+			}
+			c.Combo = strings.TrimSpace(c.Combo)
+			if c.Combo == "" {
+				c.Combo = HotkeyDisabled
+			}
+			clean = append(clean, c)
+		}
+		h.Custom = clean
+	}
+}
+
+func (h *HotkeySettings) FindCustomIndex(id string) int {
+	for i, c := range h.Custom {
+		if c.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (h *HotkeySettings) RemoveCustom(id string) bool {
+	idx := h.FindCustomIndex(id)
+	if idx < 0 {
+		return false
+	}
+	h.Custom = append(h.Custom[:idx], h.Custom[idx+1:]...)
+	return true
 }
 
 func (s *AppSettings) Normalize() {
@@ -525,6 +612,7 @@ func (s *AppSettings) Normalize() {
 	s.Theme.Normalize()
 	s.Avatar.Normalize()
 	s.Hotkeys.Normalize()
+	s.Calendar.Normalize()
 }
 
 // --- Загрузка / сохранение единого settings.json с мягким подхватом старого avatar_config.json ---
@@ -619,12 +707,13 @@ func ReloadAppSettings() AppSettings {
 // --- Модульные сиды и глобальный сид ---
 
 type globalSeedPayload struct {
-	V  int              `json:"v"`
-	T  ThemeSettings    `json:"t"`
-	A  AvatarSettings   `json:"a"`
-	K  HotkeySettings   `json:"k"`
-	Sh ShredderSettings `json:"sh"`
-	C  string           `json:"c,omitempty"` // Сид характера Ядра (без API-ключа)
+	V   int              `json:"v"`
+	T   ThemeSettings    `json:"t"`
+	A   AvatarSettings   `json:"a"`
+	K   HotkeySettings   `json:"k"`
+	Sh  ShredderSettings `json:"sh"`
+	Cal *float32         `json:"cal,omitempty"` // Инерция диска календаря (город остаётся локальным)
+	C   string           `json:"c,omitempty"`   // Сид характера Ядра (без API-ключа)
 }
 
 func encodeSeedPayload(prefix string, v any) string {
@@ -664,13 +753,15 @@ func (s AppSettings) EncodeHotkeysSeed() string {
 
 func (s AppSettings) EncodeGlobalSeed(coreSeed string) string {
 	s.Normalize()
+	inertia := s.Calendar.DiskInertia
 	return encodeSeedPayload(SeedPrefixGlobal, globalSeedPayload{
-		V:  s.Version,
-		T:  s.Theme,
-		A:  s.Avatar,
-		K:  s.Hotkeys,
-		Sh: s.Shredder,
-		C:  strings.TrimSpace(coreSeed),
+		V:   s.Version,
+		T:   s.Theme,
+		A:   s.Avatar,
+		K:   s.Hotkeys,
+		Sh:  s.Shredder,
+		Cal: &inertia,
+		C:   strings.TrimSpace(coreSeed),
 	})
 }
 
@@ -723,6 +814,10 @@ func (s *AppSettings) ApplySeed(seed string) (kind string, coreSeed string, err 
 		s.Avatar = g.A
 		s.Hotkeys = g.K
 		s.Shredder = g.Sh
+		if g.Cal != nil {
+			s.Calendar.Initialized = true
+			s.Calendar.DiskInertia = *g.Cal
+		}
 		s.Normalize()
 		return "global", strings.TrimSpace(g.C), nil
 

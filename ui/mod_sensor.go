@@ -124,6 +124,7 @@ type SensorModule struct {
 
 	ActiveTab        string // "" = СЕНСОР, "record" = ЗАПИСЬ
 	Recorder         *ScreenRecorder
+	Actions          *ActionBus
 	recResEditor     TextInput
 	recResFocused    bool
 	recFPSEditor     TextInput
@@ -406,6 +407,33 @@ func (m *SensorModule) beginRecordingOrCountdown() {
 	} else {
 		m.startRecordingNow()
 	}
+}
+
+// ToggleRecordingCurrent запускает или останавливает запись с текущими параметрами Recorder.Config.
+func (m *SensorModule) ToggleRecordingCurrent() {
+	rec := m.Recorder
+	if rec.IsRecording() {
+		outPath, err := rec.Stop()
+		if err != nil {
+			m.setStatus("Ошибка стопа: "+err.Error(), 3.0)
+			return
+		}
+		if outPath != "" {
+			if info, err := os.Stat(outPath); err == nil {
+				m.pushGenericFileClip(outPath, info.Size())
+			}
+			m.setStatus("Сохранено: "+filepath.Base(outPath), 3.0)
+			if m.OnActivity != nil {
+				m.OnActivity(0.9)
+			}
+		}
+		return
+	}
+	if m.IsCountingDown() {
+		m.CancelCountdown()
+		return
+	}
+	m.beginRecordingOrCountdown()
 }
 
 // ToggleRecordWithPreset запускает/останавливает запись по хоткею с заранее заданными параметрами.
@@ -939,6 +967,11 @@ func (m *SensorModule) initShredGridOrder() {
 
 func (m *SensorModule) startShredSelected(docOffFromSlot float32) {
 	if m.selectedClipIdx < 0 || m.selectedClipIdx >= len(m.Clips) {
+		return
+	}
+	if m.Actions.RecordDryRun("sensor.shred_latest", "", "Шредер: удалить последний") {
+		m.shredProgress = 0
+		m.setStatus("Записано в хоткей (файл цел)", 2.2)
 		return
 	}
 	m.shredEntry = m.Clips[m.selectedClipIdx]
@@ -1957,6 +1990,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 
 	if rl.IsMouseButtonPressed(rl.MouseButtonRight) {
 		if rl.CheckCollisionPointRec(mouse, m.openDirBtnRect(cx, cy)) {
+			m.Actions.Record("sensor.open_media_dir", "", "Открыть папку медиа", false)
 			if err := OpenFolderInExplorer(OSMMediaRoot()); err != nil {
 				m.setStatus("Не удалось открыть папку", 2.0)
 			} else {
@@ -1989,6 +2023,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		m.cancelShred(true)
 		m.ActiveTab = "record"
 		m.recWinPickerOpen = false
+		m.Actions.Record("nav.sensor_tab", "record", "Открыть: Сенсор • Запись", true)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.fileBtnRect(cx, cy)):
@@ -2020,6 +2055,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.openDirBtnRect(cx, cy)):
+		m.Actions.Record("sensor.open_dir", "", "Открыть папку ОСМ", false)
 		if err := OpenFolderInExplorer(OSMDataRoot()); err != nil {
 			m.setStatus("Не удалось открыть папку ОСМ", 2.0)
 		} else {
@@ -2039,6 +2075,7 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 
 	case rl.CheckCollisionPointRec(mouse, m.clipToggleBtnRect(cx, cy)):
 		m.WatchClipboard = !m.WatchClipboard
+		m.Actions.Record("sensor.toggle_clip", "", "Автозахват буфера: вкл/выкл", false)
 		if m.WatchClipboard {
 			m.clipInitDone = false
 			m.setStatus("Мониторинг буфера: ВКЛ", 1.8)
@@ -2048,6 +2085,10 @@ func (m *SensorModule) Update(cx, cy float32) (consumed bool) {
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.clipClearBtnRect(cx, cy)):
+		if m.Actions.RecordDryRun("sensor.clear_clips", "", "Очистить список буфера") {
+			m.setStatus("Записано в хоткей (список цел)", 2.2)
+			return true
+		}
 		m.cancelShred(false)
 		m.rowMenu.Close()
 		m.Clips = nil
@@ -2320,6 +2361,9 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 				return true
 			}
 			m.recAudioDragging = false
+			audNames := [4]string{"ПК", "ОБА", "МИК", "ВЫКЛ"}
+			idx := m.recAudioModeIndex()
+			m.Actions.Record("rec.set_audio", fmt.Sprintf("%d", idx), "Звук записи: "+audNames[idx], false)
 		}
 	}
 
@@ -2332,10 +2376,15 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 		m.recFPSFocused = false
 		m.recDelayFocused = false
 		m.ActiveTab = ""
+		m.Actions.Record("nav.sensor_tab", "", "Открыть: Сенсор • Обзор", true)
 		return true
 	}
 
 	if rl.CheckCollisionPointRec(mouse, m.recStartStopBtnRect(cx, cy)) {
+		if m.Actions.RecordDryRun("rec.toggle", "", "Старт / Стоп записи") {
+			m.setStatus("Записано в хоткей (запись не начата)", 2.2)
+			return true
+		}
 		switch {
 		case recording:
 			outPath, err := rec.Stop()
@@ -2391,6 +2440,7 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 		rec.Config.Region = RecordRegion{}
 		rec.Config.WindowTitle = ""
 		rec.Config.WindowHWND = 0
+		m.Actions.Record("rec.set_source", "full", "Запись: весь экран", false)
 		m.setStatus("Режим: весь экран", 1.8)
 		return true
 
@@ -2414,8 +2464,10 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 				rec.Config.DelaySec = 3
 				m.recDelayEditor.SetText("3")
 			}
+			m.Actions.Record("rec.set_delay", fmt.Sprintf("%d", rec.Config.DelaySec), fmt.Sprintf("Таймер записи: %dс", rec.Config.DelaySec), false)
 			m.setStatus(fmt.Sprintf("Задержка: %d сек", rec.Config.DelaySec), 1.8)
 		} else {
+			m.Actions.Record("rec.set_delay", "0", "Таймер записи: выкл", false)
 			m.setStatus("Задержка: ВЫКЛ", 1.8)
 		}
 		return true
@@ -2423,41 +2475,49 @@ func (m *SensorModule) updateRecordTab(cx, cy float32, mouse rl.Vector2) bool {
 	case rl.CheckCollisionPointRec(mouse, m.recFPS30BtnRect(cx, cy)):
 		rec.Config.FPS = 30
 		m.recFPSEditor.SetText("")
+		m.Actions.Record("rec.set_fps", "30", "Запись: 30 FPS", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recFPS60BtnRect(cx, cy)):
 		rec.Config.FPS = 60
 		m.recFPSEditor.SetText("")
+		m.Actions.Record("rec.set_fps", "60", "Запись: 60 FPS", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQOrigBtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 0
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x0", "Запись: оригинал", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQ1440BtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 1440
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x1440", "Запись: 1440p", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQ1080BtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 1080
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x1080", "Запись: 1080p", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQ720BtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 720
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x720", "Запись: 720p", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQ480BtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 480
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x480", "Запись: 480p", false)
 		return true
 
 	case rl.CheckCollisionPointRec(mouse, m.recQ360BtnRect(cx, cy)):
 		rec.Config.OutW, rec.Config.OutH = 0, 360
 		m.recResEditor.SetText("")
+		m.Actions.Record("rec.set_res", "0x360", "Запись: 360p", false)
 		return true
 	}
 

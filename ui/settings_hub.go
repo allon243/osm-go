@@ -16,6 +16,11 @@ import (
 	rl "github.com/gen2brain/raylib-go/raylib"
 )
 
+type ttsDownloadResult struct {
+	id  string
+	err error
+}
+
 type SettingsHub struct {
 	Font    rl.Font
 	ScreenW float32
@@ -58,11 +63,12 @@ type SettingsHub struct {
 	activeSlider      string
 
 	// Вкладка ХОТКЕИ: прокрутка, захват комбинации, переименование и преднастройки
-	hotkeysScroll       float32
-	captureHotkeyAction string
-	renamingHotkeyID    string
-	editingHotkeyPreset string
-	hotkeyNameInput     *TextInput
+	hotkeysScroll        float32
+	captureHotkeyAction  string
+	pendingCaptureHotkey string
+	renamingHotkeyID     string
+	editingHotkeyPreset  string
+	hotkeyNameInput      *TextInput
 
 	// Контролы преднастройки записи (аналог СЕНСОР • ЗАПИСЬ)
 	recPreFPSEditor     *TextInput
@@ -76,13 +82,16 @@ type SettingsHub struct {
 	recPreAudioThumbH   float32
 	recPreAudioInit     bool
 
-	// Вкладка ЯДРО: кэш параметров TTS и голосового ввода
-	ttsCfg     media.TTSConfig
-	ttsModels  []string
-	voiceCfg   media.VoiceConfig
-	micDevices []string
-	micProbeCh chan []string
-	micProbing int32
+	// Вкладка ЯДРО: кэш параметров TTS, загрузка голосов и микрофоны
+	ttsCfg            media.TTSConfig
+	ttsCatalog        []media.TTSVoiceEntry
+	ttsDownloadingID  string
+	ttsDownloadPct    int32
+	ttsDownloadDoneCh chan ttsDownloadResult
+	voiceCfg          media.VoiceConfig
+	micDevices        []string
+	micProbeCh        chan []string
+	micProbing        int32
 
 	// Общий выпадающий список для селекторов в АВАТАР и ЯДРО
 	ddOpen       string
@@ -96,28 +105,38 @@ type SettingsHub struct {
 	seedInput   *TextInput
 	seedFocused bool
 
-	// Вкладка ДАННЫЕ: асинхронный выбор папок Windows
-	pickedDataRootCh chan string
-	pickedMediaDirCh chan string
-	folderDialogBusy int32
+	// Вкладка ДАННЫЕ: чат, календарь, погода и выбор папок Windows
+	cityInput         *TextInput
+	cityFocused       bool
+	confirmClearChat  bool
+	confirmClearUntil float64
+	pickedDataRootCh  chan string
+	pickedMediaDirCh  chan string
+	folderDialogBusy  int32
 
 	hoveredHint string
 	statusText  string
 	statusUntil float64
 	statusErr   bool
 
-	OnSettingsChanged func()
-	GetCoreSeed       func() string
-	ApplyCoreSeed     func(seed string) error
-	OnOpenHubCore     func()
-	OnFinishedClose   func()
-	IsHotkeyFailed    func(actionID string) bool
-	GetTTSConfig      func() media.TTSConfig
-	ApplyTTSConfig    func(media.TTSConfig)
-	TestTTS           func()
-	IsTestingTTS      func() bool
-	GetVoiceConfig    func() media.VoiceConfig
-	ApplyVoiceConfig  func(media.VoiceConfig)
+	OnSettingsChanged   func()
+	GetCoreSeed         func() string
+	ApplyCoreSeed       func(seed string) error
+	OnOpenHubCore       func()
+	OnFinishedClose     func()
+	IsHotkeyFailed      func(actionID string) bool
+	GetTTSConfig        func() media.TTSConfig
+	ApplyTTSConfig      func(media.TTSConfig)
+	DeleteTTSModel      func(id string) (string, error)
+	TestTTS             func()
+	IsTestingTTS        func() bool
+	GetVoiceConfig      func() media.VoiceConfig
+	ApplyVoiceConfig    func(media.VoiceConfig)
+	Actions             *ActionBus
+	OnStartRecordHotkey func()
+	GetChatStats        func() (msgCount int, tokens int)
+	OnClearChat         func()
+	OnRefreshWeather    func(city string)
 }
 
 func NewSettingsHub(font rl.Font) *SettingsHub {
@@ -135,6 +154,8 @@ func NewSettingsHub(font rl.Font) *SettingsHub {
 		recPreResEditor:   NewTextInput(),
 		recPreDelayEditor: NewTextInput(),
 		seedInput:         NewTextInput(),
+		cityInput:         NewTextInput(),
+		ttsDownloadDoneCh: make(chan ttsDownloadResult, 2),
 		micProbeCh:        make(chan []string, 2),
 		pickedDataRootCh:  make(chan string, 2),
 		pickedMediaDirCh:  make(chan string, 2),
@@ -155,6 +176,7 @@ func NewSettingsHub(font rl.Font) *SettingsHub {
 	s.syncThemeHexFromModel()
 	s.syncAvatarHexFromModel()
 	s.refreshSeedInput()
+	s.cityInput.SetText(s.cfg.Calendar.WeatherCity)
 	return s
 }
 
@@ -184,7 +206,8 @@ func (s *SettingsHub) IsInteracting() bool {
 		s.hotkeyNameInput.IsDragging() ||
 		s.recPreFPSEditor.IsDragging() ||
 		s.recPreResEditor.IsDragging() ||
-		s.recPreDelayEditor.IsDragging()
+		s.recPreDelayEditor.IsDragging() ||
+		s.cityInput.IsDragging()
 }
 
 func (s *SettingsHub) cancelStylePreview() {
@@ -226,6 +249,8 @@ func (s *SettingsHub) SetFocused(v bool) {
 		s.recPreResFocused = false
 		s.recPreDelayFocused = false
 		s.recPreAudioDragging = false
+		s.cityFocused = false
+		s.confirmClearChat = false
 		s.activeSlider = ""
 		s.resizingHex = false
 		s.closeThemeCatalog()
@@ -238,6 +263,7 @@ func (s *SettingsHub) SetFocused(v bool) {
 		s.recPreFPSEditor.CancelDrag()
 		s.recPreResEditor.CancelDrag()
 		s.recPreDelayEditor.CancelDrag()
+		s.cityInput.CancelDrag()
 	}
 }
 
@@ -337,6 +363,8 @@ func (s *SettingsHub) StartOpen(side int, centerX, centerY float32) {
 	s.cfg = CurrentAppSettings()
 	s.syncThemeHexFromModel()
 	s.syncAvatarHexFromModel()
+	s.cityInput.SetText(s.cfg.Calendar.WeatherCity)
+	s.confirmClearChat = false
 	s.refreshCoreAudioLists(false)
 	s.refreshSeedInput()
 	s.Side = side
@@ -347,6 +375,36 @@ func (s *SettingsHub) StartOpen(side int, centerX, centerY float32) {
 	s.BeamAlpha = 210
 	s.beam.Reset()
 	s.SetFocused(false)
+	if s.pendingCaptureHotkey != "" {
+		s.ActiveMod = "keys"
+		s.captureHotkeyAction = s.pendingCaptureHotkey
+		s.pendingCaptureHotkey = ""
+		for rl.GetKeyPressed() != 0 {
+		}
+		s.setStatus("Нажмите комбинацию для нового хоткея (Esc — отмена)", 4.5, false)
+	}
+}
+
+func (s *SettingsHub) AddRecordedHotkey(steps []storage.ActionStep, autoName string) {
+	if len(steps) == 0 {
+		return
+	}
+	id := fmt.Sprintf("u%d", time.Now().UnixNano())
+	name := strings.TrimSpace(autoName)
+	if name == "" {
+		name = fmt.Sprintf("Хоткей %d", len(s.cfg.Hotkeys.Custom)+1)
+	}
+	s.cfg.Hotkeys.Custom = append(s.cfg.Hotkeys.Custom, storage.CustomHotkey{
+		ID:    id,
+		Name:  name,
+		Combo: storage.HotkeyDisabled,
+		Steps: steps,
+	})
+	s.ActiveMod = "keys"
+	s.editingHotkeyPreset = ""
+	s.hotkeysScroll = 99999
+	s.pendingCaptureHotkey = "custom:" + id
+	s.applyLive(true)
 }
 
 func (s *SettingsHub) StartClose() {
@@ -553,6 +611,21 @@ func (s *SettingsHub) Tick() {
 		s.micDevices = devs
 	default:
 	}
+
+	select {
+	case res := <-s.ttsDownloadDoneCh:
+		s.ttsDownloadingID = ""
+		atomic.StoreInt32(&s.ttsDownloadPct, 0)
+		s.ttsCatalog = media.ListTTSCatalog()
+		if res.err != nil {
+			s.setStatus("Ошибка загрузки: "+res.err.Error(), 3.4, true)
+		} else {
+			s.ttsCfg.Model = res.id
+			s.saveTTSCfg()
+			s.setStatus("Голос установлен: "+media.TTSModelDisplayName(res.id), 2.8, false)
+		}
+	default:
+	}
 }
 
 func (s *SettingsHub) Update(dt float32, blocked bool) (consumed bool) {
@@ -608,6 +681,9 @@ func (s *SettingsHub) Update(dt float32, blocked bool) (consumed bool) {
 	// Пошаговый Escape: сначала отменяем активный ввод/каталог/запись клавиш, потом закрываем окно
 	if rl.IsKeyPressed(rl.KeyEscape) {
 		switch {
+		case s.cityFocused:
+			s.cityFocused = false
+			s.cityInput.SetText(s.cfg.Calendar.WeatherCity)
 		case s.captureHotkeyAction != "":
 			s.captureHotkeyAction = ""
 			s.setStatus("Запись клавиш отменена", 1.6, false)
@@ -653,6 +729,15 @@ func (s *SettingsHub) Update(dt float32, blocked bool) (consumed bool) {
 		if prevSlider == "tts_spd" || prevSlider == "tts_vol" {
 			if s.ApplyTTSConfig != nil {
 				s.ApplyTTSConfig(s.ttsCfg)
+			}
+			if prevSlider == "tts_spd" {
+				spd := float32(1.0)
+				if s.ttsCfg.LengthScale > 0 {
+					spd = 1.0 / s.ttsCfg.LengthScale
+				}
+				s.Actions.Record("tts.set_speed", fmt.Sprintf("%.3f", s.ttsCfg.LengthScale), fmt.Sprintf("Скорость речи: %.2fx", spd), false)
+			} else {
+				s.Actions.Record("tts.set_volume", fmt.Sprintf("%.2f", s.ttsCfg.Volume), fmt.Sprintf("Громкость речи: %d%%", int(math.Round(float64(s.ttsCfg.Volume*100)))), false)
 			}
 		} else {
 			s.applyLive(true)
@@ -707,6 +792,7 @@ func (s *SettingsHub) Update(dt float32, blocked bool) (consumed bool) {
 			if math.Hypot(float64(mouse.X-sx), float64(mouse.Y-sy)) <= satHitR {
 				s.SetFocused(false)
 				s.ActiveMod = mod.ID
+				s.Actions.Record("nav.settings_tab", mod.ID, "Настройки: "+mod.Label, true)
 				switch mod.ID {
 				case "theme":
 					s.syncThemeHexFromModel()
@@ -897,10 +983,16 @@ type ddTrigger struct {
 }
 
 type ddOption struct {
-	label    string
-	selected bool
-	hint     string
-	onPick   func()
+	label      string
+	selected   bool
+	hint       string
+	onPick     func()
+	deleteHint string
+	onDelete   func()
+}
+
+func ddRowDelRect(rowR rl.Rectangle) rl.Rectangle {
+	return rl.NewRectangle(rowR.X+rowR.Width-18, rowR.Y+2, 16, 16)
 }
 
 func (s *SettingsHub) ddPanelRect(anchor rl.Rectangle, panelW float32, itemCount int) (panel rl.Rectangle, maxVis int, openUp bool) {
@@ -976,10 +1068,18 @@ func (s *SettingsHub) updateDropdowns(
 					return true, true
 				}
 				if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
+					rowW := panel.Width - 8
+					if maxScr > 1 {
+						rowW -= 5
+					}
 					for i, o := range opts {
 						ry := panel.Y + 4 + float32(i)*22 - s.ddScroll
-						rowR := rl.NewRectangle(panel.X+4, ry, panel.Width-8, 20)
+						rowR := rl.NewRectangle(panel.X+4, ry, rowW, 20)
 						if ry+20 >= panel.Y+2 && ry <= panel.Y+panel.Height-2 && rl.CheckCollisionPointRec(mouse, rowR) {
+							if o.onDelete != nil && rl.CheckCollisionPointRec(mouse, ddRowDelRect(rowR)) {
+								o.onDelete()
+								return true, true
+							}
 							s.closeDropdown()
 							if o.onPick != nil {
 								o.onPick()
@@ -1113,20 +1213,39 @@ func (s *SettingsHub) drawDropdownPanel(anchor rl.Rectangle, panelW float32, opt
 		rl.DrawRectangleRounded(rowR, 0.24, 6, rBG)
 		rl.DrawRectangleRoundedLinesEx(rowR, 0.24, 6, 1, rBrd)
 
+		maxTextW := rowR.Width - 24
+		if o.onDelete != nil {
+			maxTextW = rowR.Width - 42
+		}
+
 		cName := ColText
 		if hot || o.selected {
 			cName = rl.White
 		}
 		cName.A = uint8(245 * alphaMul)
-		fit := truncateToWidth(s.Font, o.label, 8.5, 0.25, rowR.Width-24)
+		fit := truncateToWidth(s.Font, o.label, 8.5, 0.25, maxTextW)
 		rl.DrawTextEx(s.Font, fit, rl.NewVector2(rowR.X+7, rowR.Y+(rowR.Height-8.5)*0.5), 8.5, 0.25, cName)
 
 		if o.selected {
+			checkX := rowR.X + rowR.Width - 10
+			if o.onDelete != nil {
+				checkX = rowR.X + rowR.Width - 28
+			}
 			cOk := colBrightCyan
 			cOk.A = uint8(245 * alphaMul)
-			drawSettingsCheckIcon(rowR.X+rowR.Width-10, rowR.Y+rowR.Height*0.5, 7.8, cOk)
+			drawSettingsCheckIcon(checkX, rowR.Y+rowR.Height*0.5, 7.8, cOk)
 		}
-		if hot && o.hint != "" {
+
+		delHot := false
+		if o.onDelete != nil {
+			delR := ddRowDelRect(rowR)
+			delHot = inPanel && rl.CheckCollisionPointRec(mouse, delR)
+			drawHubBtn(s.Font, delR, "×", 8.8, false, delHot, mouse, alphaMul)
+		}
+
+		if delHot && o.deleteHint != "" {
+			s.hoveredHint = o.deleteHint
+		} else if hot && o.hint != "" {
 			s.hoveredHint = o.hint
 		}
 	}
@@ -1300,6 +1419,7 @@ func (s *SettingsHub) updateThemeTab(mouse rl.Vector2, dt float32) bool {
 							s.previewBackup = nil
 							s.themeCatalog = 0
 							s.applyLive(true)
+							s.Actions.Record("theme.set_preset", p.ID, "Скин: "+p.Name, false)
 							s.setStatus("Скин: "+p.Name, 1.8, false)
 							return true
 						}
@@ -1381,6 +1501,7 @@ func (s *SettingsHub) updateThemeTab(mouse rl.Vector2, dt float32) bool {
 							s.previewBackup = nil
 							s.themeCatalog = 0
 							s.applyLive(true)
+							s.Actions.Record("theme.set_style", st.ID, "Скин: "+st.Name, false)
 							s.setStatus("Скин: "+st.Name, 1.8, false)
 							return true
 						}
@@ -1806,6 +1927,7 @@ func (s *SettingsHub) avatarOverlayOptions() []ddOption {
 			onPick: func() {
 				s.cfg.Avatar.OverlayMode = m
 				s.applyLive(true)
+				s.Actions.Record("avatar.set_overlay", m, "Слой: "+lbl, false)
 				s.setStatus("Слой: "+lbl, 2.0, false)
 			},
 		})
@@ -2124,15 +2246,103 @@ func isStandaloneHotkeyKey(name string) bool {
 		name == "Insert" || name == "Home" || name == "End" || name == "PgUp" || name == "PgDn"
 }
 
+type hkRowEntry struct {
+	actionID string
+	customID string
+	label    string
+	combo    string
+	isCustom bool
+	hasPre   bool
+	steps    []storage.ActionStep
+}
+
+func (s *SettingsHub) hotkeyRows() []hkRowEntry {
+	rows := make([]hkRowEntry, 0, len(storage.HotkeyActionOrder)+len(s.cfg.Hotkeys.Custom))
+	for _, id := range storage.HotkeyActionOrder {
+		rows = append(rows, hkRowEntry{
+			actionID: id,
+			label:    s.cfg.Hotkeys.LabelFor(id),
+			combo:    s.cfg.Hotkeys.BindFor(id),
+			hasPre:   hotkeyHasPreset(id),
+		})
+	}
+	for _, c := range s.cfg.Hotkeys.Custom {
+		rows = append(rows, hkRowEntry{
+			actionID: "custom:" + c.ID,
+			customID: c.ID,
+			label:    c.Name,
+			combo:    c.Combo,
+			isCustom: true,
+			steps:    c.Steps,
+		})
+	}
+	return rows
+}
+
+func (s *SettingsHub) hotkeyLabelByAction(actionID string) string {
+	if strings.HasPrefix(actionID, "custom:") {
+		cid := strings.TrimPrefix(actionID, "custom:")
+		if idx := s.cfg.Hotkeys.FindCustomIndex(cid); idx >= 0 {
+			return s.cfg.Hotkeys.Custom[idx].Name
+		}
+		return cid
+	}
+	return s.cfg.Hotkeys.LabelFor(actionID)
+}
+
+func (s *SettingsHub) setHotkeyComboByAction(actionID, combo string) {
+	if strings.HasPrefix(actionID, "custom:") {
+		cid := strings.TrimPrefix(actionID, "custom:")
+		if idx := s.cfg.Hotkeys.FindCustomIndex(cid); idx >= 0 {
+			clean := strings.TrimSpace(combo)
+			if clean == "" {
+				clean = storage.HotkeyDisabled
+			}
+			s.cfg.Hotkeys.Custom[idx].Combo = clean
+		}
+		return
+	}
+	s.cfg.Hotkeys.SetBind(actionID, combo)
+}
+
+func (s *SettingsHub) setHotkeyLabelByAction(actionID, name string) {
+	if strings.HasPrefix(actionID, "custom:") {
+		cid := strings.TrimPrefix(actionID, "custom:")
+		if idx := s.cfg.Hotkeys.FindCustomIndex(cid); idx >= 0 {
+			clean := strings.TrimSpace(name)
+			if clean != "" {
+				s.cfg.Hotkeys.Custom[idx].Name = clean
+			}
+		}
+		return
+	}
+	s.cfg.Hotkeys.SetLabel(actionID, name)
+}
+
+func formatHotkeyStepsHint(steps []storage.ActionStep) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(steps))
+	for _, st := range steps {
+		if st.Label != "" {
+			parts = append(parts, st.Label)
+		} else {
+			parts = append(parts, st.ID)
+		}
+	}
+	return strings.Join(parts, " -> ")
+}
+
 func (s *SettingsHub) commitHotkeyRename() {
 	if s.renamingHotkeyID == "" {
 		return
 	}
 	id := s.renamingHotkeyID
 	s.renamingHotkeyID = ""
-	s.cfg.Hotkeys.SetLabel(id, s.hotkeyNameInput.String())
+	s.setHotkeyLabelByAction(id, s.hotkeyNameInput.String())
 	s.applyLive(true)
-	s.setStatus("Название: "+s.cfg.Hotkeys.LabelFor(id), 1.8, false)
+	s.setStatus("Название: "+s.hotkeyLabelByAction(id), 1.8, false)
 }
 
 func hotkeyHasPreset(actionID string) bool {
@@ -2148,15 +2358,16 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 		return s.updateHotkeyPresetPanel(mouse)
 	}
 	cx, cy := s.CenterX, s.CenterY
+	rows := s.hotkeyRows()
 
 	// 1. Активная запись комбинации клавиш
 	if s.captureHotkeyAction != "" {
 		actionID := s.captureHotkeyAction
 		if rl.IsKeyPressed(rl.KeyBackspace) || rl.IsKeyPressed(rl.KeyDelete) {
-			s.cfg.Hotkeys.SetBind(actionID, storage.HotkeyDisabled)
+			s.setHotkeyComboByAction(actionID, storage.HotkeyDisabled)
 			s.captureHotkeyAction = ""
 			s.applyLive(true)
-			s.setStatus(s.cfg.Hotkeys.LabelFor(actionID)+": ВЫКЛ", 2.0, false)
+			s.setStatus(s.hotkeyLabelByAction(actionID)+": ВЫКЛ", 2.0, false)
 			return true
 		}
 
@@ -2165,7 +2376,6 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 			if k == 0 {
 				break
 			}
-			// Игнорируем одиночные нажатия самих модификаторов
 			switch k {
 			case rl.KeyLeftControl, rl.KeyRightControl,
 				rl.KeyLeftAlt, rl.KeyRightAlt,
@@ -2202,21 +2412,20 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 			parts = append(parts, keyName)
 			combo := strings.Join(parts, "+")
 
-			// Проверка конфликтов с остальными действиями ОСМ
-			for _, otherID := range storage.HotkeyActionOrder {
-				if otherID == actionID {
+			for _, other := range rows {
+				if other.actionID == actionID {
 					continue
 				}
-				if strings.EqualFold(s.cfg.Hotkeys.BindFor(otherID), combo) {
-					s.setStatus("Занято: "+s.cfg.Hotkeys.LabelFor(otherID), 2.4, true)
+				if strings.EqualFold(other.combo, combo) {
+					s.setStatus("Занято: "+other.label, 2.4, true)
 					return true
 				}
 			}
 
-			s.cfg.Hotkeys.SetBind(actionID, combo)
+			s.setHotkeyComboByAction(actionID, combo)
 			s.captureHotkeyAction = ""
 			s.applyLive(true)
-			s.setStatus(s.cfg.Hotkeys.LabelFor(actionID)+": "+combo, 2.2, false)
+			s.setStatus(s.hotkeyLabelByAction(actionID)+": "+combo, 2.2, false)
 			return true
 		}
 
@@ -2229,7 +2438,7 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 
 	vp := rl.NewRectangle(cx-114, cy-80, 228, 184)
 	rowStep := float32(25)
-	totalH := float32(len(storage.HotkeyActionOrder)) * rowStep
+	totalH := float32(len(rows)) * rowStep
 	maxScr := maxFloat(0, totalH-vp.Height)
 
 	// 2. Переименование строки хоткея
@@ -2238,8 +2447,8 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 			s.commitHotkeyRename()
 			return true
 		}
-		for i, id := range storage.HotkeyActionOrder {
-			if id != s.renamingHotkeyID {
+		for i, rw := range rows {
+			if rw.actionID != s.renamingHotkeyID {
 				continue
 			}
 			ry := vp.Y + float32(i)*rowStep - s.hotkeysScroll
@@ -2276,17 +2485,23 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 		}
 	}
 
-	// 4. ПКМ по строке — сброс конкретного хоткея на стандартный
+	// 4. ПКМ по строке: встроенный -> сброс на стандарт, свой -> отключить комбинацию
 	if rl.IsMouseButtonPressed(rl.MouseButtonRight) && rl.CheckCollisionPointRec(mouse, vp) {
-		for i, id := range storage.HotkeyActionOrder {
+		for i, rw := range rows {
 			ry := vp.Y + float32(i)*rowStep - s.hotkeysScroll
 			rowR := rl.NewRectangle(vp.X, ry, vp.Width-6, 22)
 			if rl.CheckCollisionPointRec(mouse, rowR) {
-				defBind := s.cfg.Hotkeys.DefaultBindFor(id)
-				s.cfg.Hotkeys.SetBind(id, defBind)
-				s.cfg.Hotkeys.SetLabel(id, "")
-				s.applyLive(true)
-				s.setStatus("Сброшено: "+s.cfg.Hotkeys.LabelFor(id)+" ("+defBind+")", 2.2, false)
+				if rw.isCustom {
+					s.setHotkeyComboByAction(rw.actionID, storage.HotkeyDisabled)
+					s.applyLive(true)
+					s.setStatus(rw.label+": отключён", 2.0, false)
+				} else {
+					defBind := s.cfg.Hotkeys.DefaultBindFor(rw.actionID)
+					s.cfg.Hotkeys.SetBind(rw.actionID, defBind)
+					s.cfg.Hotkeys.SetLabel(rw.actionID, "")
+					s.applyLive(true)
+					s.setStatus("Сброшено: "+s.cfg.Hotkeys.LabelFor(rw.actionID)+" ("+defBind+")", 2.2, false)
+				}
 				return true
 			}
 		}
@@ -2296,20 +2511,29 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 		return false
 	}
 
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy-106, 146, 20)) {
+	// Верхний ряд: [ХОТК: ВКЛ] [+ ХОТКЕЙ] [СБРОС]
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy-106, 82, 20)) {
 		s.cfg.Hotkeys.Enabled = !s.cfg.Hotkeys.Enabled
 		s.applyLive(true)
 		return true
 	}
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+38, cy-106, 76, 20)) {
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-28, cy-106, 88, 20)) {
+		if s.OnStartRecordHotkey != nil {
+			s.OnStartRecordHotkey()
+		}
+		return true
+	}
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+64, cy-106, 50, 20)) {
+		prevCustom := s.cfg.Hotkeys.Custom
 		s.cfg.Hotkeys = storage.DefaultHotkeySettings()
+		s.cfg.Hotkeys.Custom = prevCustom
 		s.applyLive(true)
-		s.setStatus("Все хоткеи сброшены на Ctrl+Alt+...", 2.2, false)
+		s.setStatus("Базовые хоткеи сброшены (свои сохранены)", 2.2, false)
 		return true
 	}
 
 	if rl.CheckCollisionPointRec(mouse, vp) {
-		for i, id := range storage.HotkeyActionOrder {
+		for i, rw := range rows {
 			ry := vp.Y + float32(i)*rowStep - s.hotkeysScroll
 			if ry+22 < vp.Y || ry > vp.Y+vp.Height {
 				continue
@@ -2322,27 +2546,32 @@ func (s *SettingsHub) updateHotkeysTab(mouse rl.Vector2) bool {
 			clrR := rl.NewRectangle(rowR.X+rowR.Width-19, rowR.Y+3, 16, 16)
 			bindR := rl.NewRectangle(rowR.X+rowR.Width-99, rowR.Y+2, 78, 18)
 			preR := rl.NewRectangle(rowR.X+rowR.Width-117, rowR.Y+3, 16, 16)
-			hasPre := hotkeyHasPreset(id)
 
 			switch {
 			case rl.CheckCollisionPointRec(mouse, renR):
-				s.renamingHotkeyID = id
-				s.hotkeyNameInput.SetText(s.cfg.Hotkeys.LabelFor(id))
+				s.renamingHotkeyID = rw.actionID
+				s.hotkeyNameInput.SetText(rw.label)
 				s.hotkeyNameInput.SelectAll()
 				return true
-			case hasPre && rl.CheckCollisionPointRec(mouse, preR):
-				s.editingHotkeyPreset = id
-				if id == "toggle_record" {
+			case rw.hasPre && rl.CheckCollisionPointRec(mouse, preR):
+				s.editingHotkeyPreset = rw.actionID
+				if rw.actionID == "toggle_record" {
 					s.syncRecPresetEditors()
 				}
 				return true
 			case rl.CheckCollisionPointRec(mouse, clrR):
-				s.cfg.Hotkeys.SetBind(id, storage.HotkeyDisabled)
-				s.applyLive(true)
-				s.setStatus(s.cfg.Hotkeys.LabelFor(id)+": отключён", 1.8, false)
+				if rw.isCustom {
+					s.cfg.Hotkeys.RemoveCustom(rw.customID)
+					s.applyLive(true)
+					s.setStatus("Удалён хоткей: "+rw.label, 2.0, false)
+				} else {
+					s.cfg.Hotkeys.SetBind(rw.actionID, storage.HotkeyDisabled)
+					s.applyLive(true)
+					s.setStatus(rw.label+": отключён", 1.8, false)
+				}
 				return true
 			case rl.CheckCollisionPointRec(mouse, bindR) || rl.CheckCollisionPointRec(mouse, rowR):
-				s.captureHotkeyAction = id
+				s.captureHotkeyAction = rw.actionID
 				for rl.GetKeyPressed() != 0 {
 				}
 				s.setStatus("Нажмите комбинацию (Del — выкл, Esc — отмена)", 4.0, false)
@@ -2362,23 +2591,31 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 	cx, cy := s.CenterX, s.CenterY
 	s.drawTabTitle("НАСТРОЙКИ • ХОТКЕИ", alphaMul)
 
-	enBtn := rl.NewRectangle(cx-114, cy-106, 146, 20)
-	resBtn := rl.NewRectangle(cx+38, cy-106, 76, 20)
-	enLbl := "ХОТКЕИ: ВЫКЛ"
+	enBtn := rl.NewRectangle(cx-114, cy-106, 82, 20)
+	addBtn := rl.NewRectangle(cx-28, cy-106, 88, 20)
+	resBtn := rl.NewRectangle(cx+64, cy-106, 50, 20)
+
+	enLbl := "ВЫКЛ"
 	if s.cfg.Hotkeys.Enabled {
-		enLbl = "ХОТКЕИ: ВКЛ"
+		enLbl = "ХОТК: ВКЛ"
 	}
-	drawHubBtn(s.Font, enBtn, enLbl, 8.6, s.cfg.Hotkeys.Enabled, false, mouse, alphaMul)
-	drawHubBtn(s.Font, resBtn, "СБРОС", 8.6, false, false, mouse, alphaMul)
-	if rl.CheckCollisionPointRec(mouse, enBtn) {
+	drawHubBtn(s.Font, enBtn, enLbl, 8.2, s.cfg.Hotkeys.Enabled, false, mouse, alphaMul)
+	drawHubBtn(s.Font, addBtn, "+ ХОТКЕЙ", 8.2, false, false, mouse, alphaMul)
+	drawHubBtn(s.Font, resBtn, "СБРОС", 8.0, false, false, mouse, alphaMul)
+
+	switch {
+	case rl.CheckCollisionPointRec(mouse, enBtn):
 		s.hoveredHint = "Включить или приостановить все глобальные хоткеи"
-	} else if rl.CheckCollisionPointRec(mouse, resBtn) {
-		s.hoveredHint = "Сбросить все 9 комбинаций и названия по умолчанию"
+	case rl.CheckCollisionPointRec(mouse, addBtn):
+		s.hoveredHint = "Записать свой хоткей на любое действие или цепочку в ОСМ"
+	case rl.CheckCollisionPointRec(mouse, resBtn):
+		s.hoveredHint = "Сбросить базовые 9 комбинаций (созданные хоткеи сохранятся)"
 	}
 
+	rows := s.hotkeyRows()
 	vp := rl.NewRectangle(cx-114, cy-80, 228, 184)
 	rowStep := float32(25)
-	totalH := float32(len(storage.HotkeyActionOrder)) * rowStep
+	totalH := float32(len(rows)) * rowStep
 	maxScr := maxFloat(0, totalH-vp.Height)
 	s.hotkeysScroll = clampValFloat(s.hotkeysScroll, 0, maxScr)
 
@@ -2389,14 +2626,14 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 
 	inVP := rl.CheckCollisionPointRec(mouse, vp)
 	uiBeginScissor(int32(vp.X), int32(vp.Y), int32(vp.Width), int32(vp.Height))
-	for i, id := range storage.HotkeyActionOrder {
+	for i, rw := range rows {
 		ry := vp.Y + float32(i)*rowStep - s.hotkeysScroll
 		if ry+22 < vp.Y || ry > vp.Y+vp.Height {
 			continue
 		}
 		rowR := rl.NewRectangle(vp.X, ry, vp.Width-6, 22)
 
-		if s.renamingHotkeyID == id {
+		if s.renamingHotkeyID == rw.actionID {
 			inR := rl.NewRectangle(rowR.X+4, rowR.Y+2, rowR.Width-52, 18)
 			okR := rl.NewRectangle(rowR.X+rowR.Width-44, rowR.Y+2, 20, 18)
 			noR := rl.NewRectangle(rowR.X+rowR.Width-21, rowR.Y+2, 19, 18)
@@ -2417,7 +2654,7 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 			continue
 		}
 
-		capturing := s.captureHotkeyAction == id
+		capturing := s.captureHotkeyAction == rw.actionID
 		hotRow := inVP && rl.CheckCollisionPointRec(mouse, rowR)
 
 		bg := colInputBG
@@ -2428,29 +2665,36 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 		} else if hotRow {
 			bg = colSatHover
 			brd = ColBorder
+		} else if rw.isCustom {
+			brd = ColBorder
 		}
 		bg.A = uint8(230 * effA)
 		brd.A = uint8(210 * effA)
 		rl.DrawRectangleRounded(rowR, 0.24, 6, bg)
 		rl.DrawRectangleRoundedLinesEx(rowR, 0.24, 6, 1, brd)
 
+		// Акцентная полоска слева для пользовательских хоткеев
+		if rw.isCustom {
+			barC := colShredAmber
+			barC.A = uint8(225 * effA)
+			rl.DrawRectangleRounded(rl.NewRectangle(rowR.X+1, rowR.Y+3, 1.8, rowR.Height-6), 0.9, 4, barC)
+		}
+
 		renR := rl.NewRectangle(rowR.X+3, rowR.Y+3, 16, 16)
 		clrR := rl.NewRectangle(rowR.X+rowR.Width-19, rowR.Y+3, 16, 16)
 		bindR := rl.NewRectangle(rowR.X+rowR.Width-99, rowR.Y+2, 78, 18)
 		preR := rl.NewRectangle(rowR.X+rowR.Width-117, rowR.Y+3, 16, 16)
-		hasPre := hotkeyHasPreset(id)
 
 		drawHubBtn(s.Font, renR, "И", 7.6, false, false, mouse, effA)
-		if hasPre {
+		if rw.hasPre {
 			drawHubBtn(s.Font, preR, "П", 7.6, false, false, mouse, effA)
 		}
 
-		label := s.cfg.Hotkeys.LabelFor(id)
 		nameMaxW := rowR.Width - 124
-		if hasPre {
+		if rw.hasPre {
 			nameMaxW = rowR.Width - 142
 		}
-		fitName := truncateToWidth(s.Font, label, 8.4, 0.28, nameMaxW)
+		fitName := truncateToWidth(s.Font, rw.label, 8.4, 0.28, nameMaxW)
 		cN := ColText
 		if capturing || hotRow {
 			cN = rl.White
@@ -2458,17 +2702,15 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 		cN.A = uint8(240 * effA)
 		rl.DrawTextEx(s.Font, fitName, rl.NewVector2(rowR.X+22, rowR.Y+6.3), 8.4, 0.28, cN)
 
-		// Пилюля текущей комбинации
-		rawBind := s.cfg.Hotkeys.BindFor(id)
-		bindTxt := rawBind
-		isDisabled := rawBind == "" || strings.EqualFold(rawBind, storage.HotkeyDisabled)
+		bindTxt := rw.combo
+		isDisabled := rw.combo == "" || strings.EqualFold(rw.combo, storage.HotkeyDisabled)
 		if capturing {
 			bindTxt = "Нажмите..."
 		} else if isDisabled {
 			bindTxt = "ВЫКЛ"
 		}
 
-		isFailed := s.cfg.Hotkeys.Enabled && !capturing && !isDisabled && s.IsHotkeyFailed != nil && s.IsHotkeyFailed(id)
+		isFailed := s.cfg.Hotkeys.Enabled && !capturing && !isDisabled && s.IsHotkeyFailed != nil && s.IsHotkeyFailed(rw.actionID)
 
 		bBG := color.RGBA{4, 10, 22, uint8(220 * effA)}
 		bBrd := ColBorder
@@ -2502,15 +2744,21 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 		if inVP {
 			switch {
 			case rl.CheckCollisionPointRec(mouse, renR):
-				s.hoveredHint = "Переименовать «" + label + "»"
-			case hasPre && rl.CheckCollisionPointRec(mouse, preR):
-				s.hoveredHint = "Преднастройки для «" + label + "»"
+				s.hoveredHint = "Переименовать «" + rw.label + "»"
+			case rw.hasPre && rl.CheckCollisionPointRec(mouse, preR):
+				s.hoveredHint = "Преднастройки для «" + rw.label + "»"
 			case rl.CheckCollisionPointRec(mouse, clrR):
-				s.hoveredHint = "Отключить хоткей «" + label + "»"
+				if rw.isCustom {
+					s.hoveredHint = "Удалить хоткей «" + rw.label + "»"
+				} else {
+					s.hoveredHint = "Отключить хоткей «" + rw.label + "»"
+				}
 			case isFailed && hotRow:
 				s.hoveredHint = "Занято другой программой Windows — нажмите ЛКМ для замены"
 			case hotRow:
-				if id == "push_to_talk" {
+				if rw.isCustom {
+					s.hoveredHint = "Действие: " + formatHotkeyStepsHint(rw.steps)
+				} else if rw.actionID == "push_to_talk" {
 					s.hoveredHint = "Удерживайте для записи голоса • ПКМ — сброс"
 				} else {
 					s.hoveredHint = "ЛКМ — задать клавиши • ПКМ — сброс на стандарт"
@@ -2520,7 +2768,6 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 	}
 	rl.EndScissorMode()
 
-	// Полоска прокрутки справа
 	if maxScr > 1 {
 		trX := vp.X + vp.Width - 3
 		trCol := ColLine
@@ -2534,7 +2781,7 @@ func (s *SettingsHub) drawHotkeysTab(mouse rl.Vector2, alphaMul float32) {
 		rl.DrawRectangleRounded(rl.NewRectangle(trX, thumbY, 3, thumbH), 0.8, 4, thCol)
 	}
 
-	s.drawTabStatus("Колесо — прокрутка • ЛКМ — запись • ПКМ — сброс", alphaMul)
+	s.drawTabStatus("Колесо — прокрутка • ЛКМ — клавиши • + ХОТКЕЙ", alphaMul)
 }
 
 func (s *SettingsHub) syncRecPresetEditors() {
@@ -3240,7 +3487,7 @@ func (s *SettingsHub) refreshCoreAudioLists(forceMics bool) {
 	} else {
 		s.voiceCfg = media.DefaultVoiceConfig()
 	}
-	s.ttsModels = media.ListTTSModels()
+	s.ttsCatalog = media.ListTTSCatalog()
 
 	if forceMics || len(s.micDevices) == 0 {
 		s.probeMicDevicesAsync()
@@ -3275,22 +3522,90 @@ func (s *SettingsHub) saveVoiceCfg() {
 	}
 }
 
+func (s *SettingsHub) startDownloadTTSModel(id, displayName string) {
+	if s.ttsDownloadingID != "" {
+		s.setStatus("Уже идёт загрузка другого голоса...", 2.0, false)
+		return
+	}
+	s.ttsDownloadingID = id
+	atomic.StoreInt32(&s.ttsDownloadPct, 1)
+	s.setStatus("Скачиваю голос: "+displayName+"...", 3.0, false)
+
+	go func() {
+		err := media.DownloadTTSModel(id, func(pct int) {
+			atomic.StoreInt32(&s.ttsDownloadPct, int32(pct))
+		})
+		s.ttsDownloadDoneCh <- ttsDownloadResult{id: id, err: err}
+	}()
+}
+
 func (s *SettingsHub) coreDropdownData(id string, cx, cy float32) (anchor rl.Rectangle, panelW float32, opts []ddOption, emptyMsg string) {
 	switch id {
 	case "dd_tts_model":
-		anchor = rl.NewRectangle(cx-112, cy-82, 224, 20)
+		anchor = rl.NewRectangle(cx-112, cy-82, 132, 20)
 		panelW = 224
 		emptyMsg = "Модели не найдены в bin/sherpa/models"
-		for _, mdl := range s.ttsModels {
-			m := mdl
-			opts = append(opts, ddOption{
-				label:    m,
-				selected: s.ttsCfg.Model == m,
-				hint:     "Выбрать голос TTS: " + m,
+		for _, entry := range s.ttsCatalog {
+			e := entry
+			lbl := e.DisplayName
+			hint := e.Desc
+			if !e.Installed {
+				lbl += " [скачать]"
+				hint = "Скачать и установить: " + e.Desc
+			}
+			opt := ddOption{
+				label:    lbl,
+				selected: e.Installed && s.ttsCfg.Model == e.ID,
+				hint:     hint,
 				onPick: func() {
-					s.ttsCfg.Model = m
+					if !e.Installed {
+						s.startDownloadTTSModel(e.ID, e.DisplayName)
+						return
+					}
+					s.ttsCfg.Model = e.ID
 					s.saveTTSCfg()
-					s.setStatus("Голос: "+m, 2.0, false)
+					s.Actions.Record("tts.set_model", e.ID, "Голос: "+e.DisplayName, false)
+					s.setStatus("Голос: "+e.DisplayName, 2.0, false)
+				},
+			}
+			if e.Installed {
+				opt.deleteHint = "Удалить модель с диска: " + e.DisplayName
+				opt.onDelete = func() {
+					if s.ttsDownloadingID == e.ID {
+						s.setStatus("Дождитесь окончания загрузки", 2.0, true)
+						return
+					}
+					if s.DeleteTTSModel == nil {
+						return
+					}
+					nextModel, err := s.DeleteTTSModel(e.ID)
+					s.ttsCatalog = media.ListTTSCatalog()
+					if err != nil {
+						s.setStatus("Ошибка удаления: "+err.Error(), 2.8, true)
+						return
+					}
+					s.ttsCfg.Model = nextModel
+					s.setStatus("Удалена модель: "+e.DisplayName, 2.2, false)
+				}
+			}
+			opts = append(opts, opt)
+		}
+
+	case "dd_tts_effect":
+		anchor = rl.NewRectangle(cx+24, cy-82, 88, 20)
+		panelW = 148
+		for _, eff := range media.TTSEffectOptions() {
+			ef := eff
+			lbl := media.TTSEffectLabel(ef)
+			opts = append(opts, ddOption{
+				label:    lbl,
+				selected: s.ttsCfg.Effect == ef,
+				hint:     media.TTSEffectHint(ef),
+				onPick: func() {
+					s.ttsCfg.Effect = ef
+					s.saveTTSCfg()
+					s.Actions.Record("tts.set_effect", ef, "Тембр: "+lbl, false)
+					s.setStatus("Тембр: "+lbl, 1.8, false)
 				},
 			})
 		}
@@ -3381,7 +3696,8 @@ func (s *SettingsHub) coreDropdownData(id string, cx, cy float32) (anchor rl.Rec
 
 func (s *SettingsHub) coreDropdownTriggers(cx, cy float32) []ddTrigger {
 	return []ddTrigger{
-		{id: "dd_tts_model", rect: rl.NewRectangle(cx-112, cy-82, 224, 20)},
+		{id: "dd_tts_model", rect: rl.NewRectangle(cx-112, cy-82, 132, 20)},
+		{id: "dd_tts_effect", rect: rl.NewRectangle(cx+24, cy-82, 88, 20)},
 		{id: "dd_mic", rect: rl.NewRectangle(cx-112, cy+2, 194, 20)},
 		{id: "dd_voice_fmt", rect: rl.NewRectangle(cx-112, cy+26, 52, 20)},
 		{id: "dd_voice_br", rect: rl.NewRectangle(cx-56, cy+26, 52, 20)},
@@ -3402,7 +3718,7 @@ func (s *SettingsHub) updateCoreTab(mouse rl.Vector2, dt float32) bool {
 		},
 		func(id string) {
 			if id == "dd_tts_model" {
-				s.ttsModels = media.ListTTSModels()
+				s.ttsCatalog = media.ListTTSCatalog()
 			}
 		},
 	); blk {
@@ -3449,6 +3765,7 @@ func (s *SettingsHub) updateCoreTab(mouse rl.Vector2, dt float32) bool {
 	case rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-112, cy-106, 142, 20)):
 		s.ttsCfg.Enabled = !s.ttsCfg.Enabled
 		s.saveTTSCfg()
+		s.Actions.Record("tts.toggle", "", "Озвучка: вкл/выкл", false)
 		if s.ttsCfg.Enabled {
 			s.setStatus("Автоозвучка ответов: ВКЛ", 1.8, false)
 		} else {
@@ -3556,15 +3873,29 @@ func (s *SettingsHub) drawCoreTab(mouse rl.Vector2, alphaMul float32) {
 		}
 	}
 
-	// 2. Селектор модели TTS (без стрелок — выпадающий список)
-	modelR := rl.NewRectangle(cx-112, cy-82, 224, 20)
-	modelName := s.ttsCfg.Model
-	if modelName == "" {
-		modelName = "Модель не выбрана"
+	// 2. Селекторы голоса TTS и тембра (DSP)
+	modelR := rl.NewRectangle(cx-112, cy-82, 132, 20)
+	effR := rl.NewRectangle(cx+24, cy-82, 88, 20)
+
+	modelLbl := media.TTSModelDisplayName(s.ttsCfg.Model)
+	if modelLbl == "" {
+		modelLbl = "Голос..."
 	}
-	s.drawDropdownTrigger(modelR, modelName, 8.2, s.ddOpen == "dd_tts_model", trigMouse, alphaMul)
+	if s.ttsDownloadingID != "" {
+		pct := atomic.LoadInt32(&s.ttsDownloadPct)
+		modelLbl = fmt.Sprintf("Загр. %d%%...", pct)
+	}
+	s.drawDropdownTrigger(modelR, modelLbl, 8.2, s.ddOpen == "dd_tts_model", trigMouse, alphaMul)
+	s.drawDropdownTrigger(effR, media.TTSEffectLabel(s.ttsCfg.Effect), 8.0, s.ddOpen == "dd_tts_effect", trigMouse, alphaMul)
+
 	if rl.CheckCollisionPointRec(trigMouse, modelR) {
-		s.hoveredHint = fmt.Sprintf("Выбор модели озвучки (%d шт.): %s", len(s.ttsModels), modelName)
+		if s.ttsDownloadingID != "" {
+			s.hoveredHint = fmt.Sprintf("Скачиваю %s (%d%%)...", media.TTSModelDisplayName(s.ttsDownloadingID), atomic.LoadInt32(&s.ttsDownloadPct))
+		} else {
+			s.hoveredHint = "Выбор или скачивание голоса: " + modelLbl
+		}
+	} else if rl.CheckCollisionPointRec(trigMouse, effR) {
+		s.hoveredHint = "Тембр голоса: " + media.TTSEffectHint(s.ttsCfg.Effect)
 	}
 
 	// 3. Ползунки скорости и громкости TTS
@@ -3691,19 +4022,95 @@ func (s *SettingsHub) drawCoreTab(mouse rl.Vector2, alphaMul float32) {
 	s.drawTabStatus("Озвучка, микрофон и характер Ядра", alphaMul)
 }
 
-// --- 5. Вкладка ДАННЫЕ ---
+// --- 5. Вкладка ДАННЫЕ (чат, календарь, погода, папки и шредер) ---
+
+func (s *SettingsHub) commitWeatherCity() {
+	city := strings.TrimSpace(s.cityInput.String())
+	s.cityFocused = false
+	s.cfg.Calendar.WeatherCity = city
+	s.applyLive(true)
+	if s.OnRefreshWeather != nil {
+		s.OnRefreshWeather(city)
+	}
+	if city == "" {
+		s.setStatus("Погода: автоопределение по IP", 2.0, false)
+	} else {
+		s.setStatus("Обновляю погоду: "+city, 2.2, false)
+	}
+}
 
 func (s *SettingsHub) updateDataTab(mouse rl.Vector2) bool {
+	cx, cy := s.CenterX, s.CenterY
+	if s.confirmClearChat && rl.GetTime() > s.confirmClearUntil {
+		s.confirmClearChat = false
+	}
+
+	// Ползунок инерции небесного диска календаря
+	inertTrack := rl.NewRectangle(cx-76, cy-74, 152, 4.5)
+	if v, ch, cons := s.updateSlider("cal_inert", inertTrack, s.cfg.Calendar.DiskInertia, mouse); cons {
+		if ch {
+			s.cfg.Calendar.DiskInertia = float32(math.Round(float64(v)*20.0) / 20.0)
+			s.applyLive(false)
+		}
+		return true
+	}
+
+	// Поле города для погоды
+	cityR := rl.NewRectangle(cx-72, cy-58, 134, 19)
+	if s.cityInput.HandleMouse(cityR, s.Font, 8.8) {
+		s.cityFocused = true
+		return true
+	}
+	if s.cityInput.UpdateKeyboard(s.cityFocused) {
+		s.commitWeatherCity()
+		return true
+	}
+
 	if !rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
 		return false
 	}
-	cx, cy := s.CenterX, s.CenterY
 
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-112, cy-72, 86, 20)) {
+	if rl.CheckCollisionPointRec(mouse, cityR) {
+		s.cityFocused = true
+		return true
+	}
+	if s.cityFocused {
+		s.commitWeatherCity()
+	}
+
+	// 1. Новый чат (с двойным подтверждением)
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+36, cy-106, 78, 22)) {
+		if s.Actions.RecordDryRun("mem.clear_chat", "", "Новый чат (очистка истории)") {
+			s.setStatus("Записано в хоткей (чат цел)", 2.2, false)
+			return true
+		}
+		if !s.confirmClearChat {
+			s.confirmClearChat = true
+			s.confirmClearUntil = rl.GetTime() + 3.0
+			s.setStatus("Нажмите ещё раз для очистки истории", 2.8, false)
+			return true
+		}
+		s.confirmClearChat = false
+		if s.OnClearChat != nil {
+			s.OnClearChat()
+			s.setStatus("Новый диалог начат", 2.0, false)
+		}
+		return true
+	}
+	s.confirmClearChat = false
+
+	// 2. Обновить погоду
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+66, cy-58, 48, 19)) {
+		s.commitWeatherCity()
+		return true
+	}
+
+	// 3. Папка данных
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy-19, 86, 19)) {
 		s.openFolderPickerAsync(true)
 		return true
 	}
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-20, cy-72, 64, 20)) {
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-22, cy-19, 66, 19)) {
 		if err := storage.OpenFolderInExplorer(storage.OSMDataRoot()); err != nil {
 			s.setStatus("Не удалось открыть папку", 2.0, true)
 		} else {
@@ -3711,7 +4118,7 @@ func (s *SettingsHub) updateDataTab(mouse rl.Vector2) bool {
 		}
 		return true
 	}
-	if storage.HasCustomDataRoot() && rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+50, cy-72, 62, 20)) {
+	if storage.HasCustomDataRoot() && rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+50, cy-19, 64, 19)) {
 		_ = storage.SetOSMDataRoot("")
 		s.cfg = storage.ReloadAppSettings()
 		s.applyLive(false)
@@ -3719,11 +4126,12 @@ func (s *SettingsHub) updateDataTab(mouse rl.Vector2) bool {
 		return true
 	}
 
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-112, cy-10, 86, 20)) {
+	// 4. Папка медиа
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy+18, 86, 19)) {
 		s.openFolderPickerAsync(false)
 		return true
 	}
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-20, cy-10, 64, 20)) {
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-22, cy+18, 66, 19)) {
 		if err := storage.OpenFolderInExplorer(storage.OSMMediaRoot()); err != nil {
 			s.setStatus("Не удалось открыть папку", 2.0, true)
 		} else {
@@ -3731,19 +4139,24 @@ func (s *SettingsHub) updateDataTab(mouse rl.Vector2) bool {
 		}
 		return true
 	}
-	if storage.HasCustomMediaDir() && rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+50, cy-10, 62, 20)) {
+	if storage.HasCustomMediaDir() && rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx+50, cy+18, 64, 19)) {
 		_ = storage.SetOSMMediaDir("")
 		s.setStatus("Папка медиа: по умолчанию", 2.2, false)
 		return true
 	}
 
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-112, cy+34, 224, 22)) {
+	// 5. Шредер и кэш миниатюр
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy+46, 228, 20)) {
 		s.cfg.Shredder.RecycleAllFiles = !s.cfg.Shredder.RecycleAllFiles
 		s.applyLive(true)
 		return true
 	}
 
-	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-112, cy+64, 224, 22)) {
+	if rl.CheckCollisionPointRec(mouse, rl.NewRectangle(cx-114, cy+72, 228, 20)) {
+		if s.Actions.RecordDryRun("data.clear_cache", "", "Очистить кэш миниатюр") {
+			s.setStatus("Записано в хоткей (кэш цел)", 2.2, false)
+			return true
+		}
 		cnt, freed, err := storage.ClearVideoThumbsCache()
 		if err != nil {
 			s.setStatus("Ошибка очистки кэша", 2.2, true)
@@ -3762,51 +4175,126 @@ func (s *SettingsHub) drawDataTab(mouse rl.Vector2, alphaMul float32) {
 	cx, cy := s.CenterX, s.CenterY
 	s.drawTabTitle("НАСТРОЙКИ • ДАННЫЕ", alphaMul)
 
+	// 1. Индикатор контекста чата (токены) + Новый чат
+	ctxBox := rl.NewRectangle(cx-114, cy-106, 146, 22)
+	clearBtn := rl.NewRectangle(cx+36, cy-106, 78, 22)
+
+	msgCnt, tokens := 0, 0
+	if s.GetChatStats != nil {
+		msgCnt, tokens = s.GetChatStats()
+	}
+	perc := clampValF(float64(tokens)/8000.0*100.0, 0, 100)
+
+	bgCtx := colInputBG
+	bgCtx.A = uint8(240 * alphaMul)
+	ctxBrd := ColBorder
+	if perc >= 80 {
+		ctxBrd = colCloseRed
+	}
+	ctxBrd.A = uint8(220 * alphaMul)
+	rl.DrawRectangleRounded(ctxBox, 0.28, 6, bgCtx)
+	rl.DrawRectangleRoundedLinesEx(ctxBox, 0.28, 6, 1, ctxBrd)
+
+	ctxLbl := fmt.Sprintf("ЧАТ:%d • ~%d ТОК.", msgCnt, tokens)
+	cTxt := ColText
+	cTxt.A = uint8(235 * alphaMul)
+	rl.DrawTextEx(s.Font, ctxLbl, rl.NewVector2(ctxBox.X+6, ctxBox.Y+3.5), 8.6, 0.3, cTxt)
+
+	barTr := rl.NewRectangle(ctxBox.X+6, ctxBox.Y+ctxBox.Height-6, ctxBox.Width-12, 3.0)
+	cTr := ColLine
+	cTr.A = uint8(175 * alphaMul)
+	rl.DrawRectangleRounded(barTr, 0.8, 4, cTr)
+	if w := barTr.Width * clamp01f(float32(perc/100.0)); w > 1 {
+		rl.DrawRectangleRounded(rl.NewRectangle(barTr.X, barTr.Y, w, barTr.Height), 0.8, 4, ctxBrd)
+	}
+
+	clearLbl := "НОВЫЙ ЧАТ"
+	if s.confirmClearChat {
+		clearLbl = "ТОЧНО?"
+	}
+	drawHubBtn(s.Font, clearBtn, clearLbl, 8.2, false, s.confirmClearChat || rl.CheckCollisionPointRec(mouse, clearBtn), mouse, alphaMul)
+
+	// 2. Инерция диска календаря
+	inertTrack := rl.NewRectangle(cx-76, cy-74, 152, 4.5)
+	s.drawSlider(
+		"ИНЕР",
+		fmt.Sprintf("%d%%", int(math.Round(float64(s.cfg.Calendar.DiskInertia*100)))),
+		"Инерция вращения солнца и луны в календаре планов",
+		inertTrack,
+		s.cfg.Calendar.DiskInertia,
+		colBrightCyan,
+		s.activeSlider == "cal_inert",
+		mouse,
+		alphaMul,
+	)
+
+	// 3. Город для погоды в календаре
 	cLbl := ColMuted
 	cLbl.A = uint8(225 * alphaMul)
+	rl.DrawTextEx(s.Font, "ГОРОД:", rl.NewVector2(cx-114, cy-53), 8.4, 0.3, cLbl)
+	cityR := rl.NewRectangle(cx-72, cy-58, 134, 19)
+	cityBtn := rl.NewRectangle(cx+66, cy-58, 48, 19)
+	cBG := colInputBG
+	cBG.A = uint8(240 * alphaMul)
+	cBrd := ColBorder
+	if s.cityFocused {
+		cBrd = colBrightCyan
+	}
+	cBrd.A = uint8(230 * alphaMul)
+	rl.DrawRectangleRounded(cityR, 0.25, 6, cBG)
+	rl.DrawRectangleRoundedLinesEx(cityR, 0.25, 6, 1, cBrd)
+	s.cityInput.Draw(rl.NewRectangle(cityR.X+5, cityR.Y+2, cityR.Width-10, cityR.Height-4), s.Font, 8.8, "Авто (по IP)", s.cityFocused, alphaMul)
+	drawHubBtn(s.Font, cityBtn, "ОБН.", 8.2, false, false, mouse, alphaMul)
+
+	// 4. Папки данных и медиа
 	cPath := ColText
-	cPath.A = uint8(240 * alphaMul)
+	cPath.A = uint8(235 * alphaMul)
 
-	dPick := rl.NewRectangle(cx-112, cy-72, 86, 20)
-	dOpen := rl.NewRectangle(cx-20, cy-72, 64, 20)
-	dRes := rl.NewRectangle(cx+50, cy-72, 62, 20)
-
-	rl.DrawTextEx(s.Font, "КОРНЕВАЯ ПАПКА ДАННЫХ:", rl.NewVector2(cx-112, cy-106), 8.6, 0.35, cLbl)
-	dPath := truncateToWidth(s.Font, storage.OSMDataRoot(), 8.8, 0.3, 224)
-	rl.DrawTextEx(s.Font, dPath, rl.NewVector2(cx-112, cy-91), 8.8, 0.3, cPath)
-	drawHubBtn(s.Font, dPick, "ВЫБРАТЬ", 8.4, false, false, mouse, alphaMul)
-	drawHubBtn(s.Font, dOpen, "ОТКР.", 8.4, false, false, mouse, alphaMul)
+	dPick := rl.NewRectangle(cx-114, cy-19, 86, 19)
+	dOpen := rl.NewRectangle(cx-22, cy-19, 66, 19)
+	dRes := rl.NewRectangle(cx+50, cy-19, 64, 19)
+	dPath := truncateToWidth(s.Font, "ДАННЫЕ: "+storage.OSMDataRoot(), 8.3, 0.25, 228)
+	rl.DrawTextEx(s.Font, dPath, rl.NewVector2(cx-114, cy-31), 8.3, 0.25, cPath)
+	drawHubBtn(s.Font, dPick, "ВЫБРАТЬ", 8.2, false, false, mouse, alphaMul)
+	drawHubBtn(s.Font, dOpen, "ОТКР.", 8.2, false, false, mouse, alphaMul)
 	drResetA := alphaMul
 	if !storage.HasCustomDataRoot() {
 		drResetA *= 0.4
 	}
-	drawHubBtn(s.Font, dRes, "СБРОС", 8.4, false, false, mouse, drResetA)
+	drawHubBtn(s.Font, dRes, "СБРОС", 8.2, false, false, mouse, drResetA)
 
-	mPick := rl.NewRectangle(cx-112, cy-10, 86, 20)
-	mOpen := rl.NewRectangle(cx-20, cy-10, 64, 20)
-	mRes := rl.NewRectangle(cx+50, cy-10, 62, 20)
-
-	rl.DrawTextEx(s.Font, "ПАПКА МЕДИА (ВИДЕО / СКРИНЫ):", rl.NewVector2(cx-112, cy-44), 8.6, 0.35, cLbl)
-	mPath := truncateToWidth(s.Font, storage.OSMMediaRoot(), 8.8, 0.3, 224)
-	rl.DrawTextEx(s.Font, mPath, rl.NewVector2(cx-112, cy-29), 8.8, 0.3, cPath)
-	drawHubBtn(s.Font, mPick, "ВЫБРАТЬ", 8.4, false, false, mouse, alphaMul)
-	drawHubBtn(s.Font, mOpen, "ОТКР.", 8.4, false, false, mouse, alphaMul)
+	mPick := rl.NewRectangle(cx-114, cy+18, 86, 19)
+	mOpen := rl.NewRectangle(cx-22, cy+18, 66, 19)
+	mRes := rl.NewRectangle(cx+50, cy+18, 64, 19)
+	mPath := truncateToWidth(s.Font, "МЕДИА: "+storage.OSMMediaRoot(), 8.3, 0.25, 228)
+	rl.DrawTextEx(s.Font, mPath, rl.NewVector2(cx-114, cy+6), 8.3, 0.25, cPath)
+	drawHubBtn(s.Font, mPick, "ВЫБРАТЬ", 8.2, false, false, mouse, alphaMul)
+	drawHubBtn(s.Font, mOpen, "ОТКР.", 8.2, false, false, mouse, alphaMul)
 	mrResetA := alphaMul
 	if !storage.HasCustomMediaDir() {
 		mrResetA *= 0.4
 	}
-	drawHubBtn(s.Font, mRes, "СБРОС", 8.4, false, false, mouse, mrResetA)
+	drawHubBtn(s.Font, mRes, "СБРОС", 8.2, false, false, mouse, mrResetA)
 
-	shredBtn := rl.NewRectangle(cx-112, cy+34, 224, 22)
-	cacheBtn := rl.NewRectangle(cx-112, cy+64, 224, 22)
+	// 5. Шредер и кэш миниатюр
+	shredBtn := rl.NewRectangle(cx-114, cy+46, 228, 20)
+	cacheBtn := rl.NewRectangle(cx-114, cy+72, 228, 20)
 	shredLbl := "ШРЕДЕР: В КОРЗИНУ ТОЛЬКО ОСМ"
 	if s.cfg.Shredder.RecycleAllFiles {
 		shredLbl = "ШРЕДЕР: В КОРЗИНУ ВСЕ ФАЙЛЫ"
 	}
-	drawHubBtn(s.Font, shredBtn, shredLbl, 8.4, s.cfg.Shredder.RecycleAllFiles, false, mouse, alphaMul)
-	drawHubBtn(s.Font, cacheBtn, "ОЧИСТИТЬ КЭШ МИНИАТЮР", 8.6, false, false, mouse, alphaMul)
+	drawHubBtn(s.Font, shredBtn, shredLbl, 8.2, s.cfg.Shredder.RecycleAllFiles, false, mouse, alphaMul)
+	drawHubBtn(s.Font, cacheBtn, "ОЧИСТИТЬ КЭШ МИНИАТЮР", 8.4, false, false, mouse, alphaMul)
 
 	switch {
+	case rl.CheckCollisionPointRec(mouse, ctxBox):
+		s.hoveredHint = "Размер текущего контекста диалога в токенах"
+	case rl.CheckCollisionPointRec(mouse, clearBtn):
+		s.hoveredHint = "Начать новый диалог (факты памяти и планы сохранятся)"
+	case rl.CheckCollisionPointRec(mouse, cityR):
+		s.hoveredHint = "Город для прогноза в календаре (пусто — авто по IP)"
+	case rl.CheckCollisionPointRec(mouse, cityBtn):
+		s.hoveredHint = "Сохранить город и обновить погоду сейчас"
 	case rl.CheckCollisionPointRec(mouse, dPick):
 		s.hoveredHint = "Выбрать новую корневую папку для конфигов и данных"
 	case rl.CheckCollisionPointRec(mouse, dOpen):

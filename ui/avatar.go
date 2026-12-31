@@ -49,6 +49,7 @@ type OSMAvatar struct {
 	Hub                 *HexagonHub
 	Settings            *SettingsHub
 	Capture             *ScreenCapture
+	Actions             *ActionBus
 	hotkeys             *winapi.GlobalHotkeyManager
 	zOrder              []int // Порядок отрисовки от нижнего к верхнему (последний — поверх всех)
 	pendingHubOpen      bool
@@ -102,8 +103,21 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 	a.Hub.ScreenW = a.ScreenW
 	a.Hub.ScreenH = a.ScreenH
 	a.Hub.OnFinishedClose = a.onHubClosed
+	a.Chat.HoloScreenW = a.ScreenW
 	a.Hub.OnBringBoardToFront = func() {
 		a.bringToFront(layerBoard)
+	}
+	a.Hub.OnPlanTriggered = func(p storage.PlanItem) {
+		a.Wake()
+		if !a.Hub.IsVisible() && a.beamState == 0 {
+			a.ToggleQuickChat(true)
+		} else {
+			winapi.FocusWindowWin(uintptr(rl.GetWindowHandle()))
+		}
+		// Если автоозвучка выключена — всё равно зачитываем запланированное напоминание
+		if !a.Hub.TTS.IsEnabled() {
+			a.Hub.TTS.SpeakMessage(len(a.Chat.History)-1, fmt.Sprintf("Напоминание на %s. %s", p.TimeString(), p.Text))
+		}
 	}
 
 	a.Settings = NewSettingsHub(font)
@@ -126,12 +140,17 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 			a.Hub.TTS.Stop()
 		}
 	}
+	a.Settings.DeleteTTSModel = func(id string) (string, error) {
+		return a.Hub.TTS.DeleteModel(id)
+	}
+	a.Hub.TTS.WarmupAsync()
+
 	a.Settings.TestTTS = func() {
 		if a.Hub.TTS.IsPlayingMessage(-2) {
 			a.Hub.TTS.Stop()
 			return
 		}
-		a.Hub.TTS.SpeakMessage(-2, "Голос ОСМ проверен и готов к работе.")
+		a.Hub.TTS.SpeakMessage(-2, "Голос ОСМ проверен и готов к работе. Первая фраза стартует сразу, а следующая подготавливается в фоне.")
 	}
 	a.Settings.IsTestingTTS = func() bool {
 		return a.Hub.TTS.IsPlayingMessage(-2)
@@ -142,11 +161,33 @@ func NewOSMAvatar(onCommand func(string)) *OSMAvatar {
 	a.Settings.ApplyVoiceConfig = func(cfg media.VoiceConfig) {
 		a.Hub.Voice.ApplyConfig(cfg)
 	}
+	a.Settings.GetChatStats = func() (int, int) {
+		return a.Hub.Memory.ChatStats()
+	}
+	a.Settings.OnClearChat = func() {
+		if a.Hub.Memory.OnClearChat != nil {
+			a.Hub.Memory.OnClearChat()
+		}
+	}
+	a.Settings.OnRefreshWeather = func(city string) {
+		a.Hub.Memory.Calendar.RefreshWeather(city, true)
+	}
 	a.Settings.OnOpenHubCore = func() {
 		a.Hub.ActiveMod = "core"
 		a.pendingHubOpen = true
 		a.Settings.StartClose()
 	}
+
+	a.Actions = NewActionBus()
+	a.Hub.Actions = a.Actions
+	a.Hub.Core.Actions = a.Actions
+	a.Hub.Sensor.Actions = a.Actions
+	a.Hub.Memory.Actions = a.Actions
+	a.Hub.Memory.Calendar.Actions = a.Actions
+	a.Hub.Board.Actions = a.Actions
+	a.Settings.Actions = a.Actions
+	a.Settings.OnStartRecordHotkey = a.startHotkeyLearnMode
+	a.registerBuiltinActions()
 
 	a.hotkeys = winapi.NewGlobalHotkeyManager()
 	a.Settings.IsHotkeyFailed = func(actionID string) bool {
@@ -250,13 +291,12 @@ func (a *OSMAvatar) layerContains(layer int, mx, my, eyeX, eyeY float32, chatRec
 		if math.Hypot(float64(mx-(a.CenterX-18)), float64(my-(eyeY-5))) <= 82 {
 			return true
 		}
-		if a.beamState != 0 {
-			if rl.CheckCollisionPointRec(pt, chatRect) {
-				return true
-			}
-			if holoR, ok := a.Chat.HoloRect(chatRect); ok && rl.CheckCollisionPointRec(pt, holoR) {
-				return true
-			}
+		if a.beamState != 0 && rl.CheckCollisionPointRec(pt, chatRect) {
+			return true
+		}
+		holoAnchor := a.currentHoloAnchor(eyeX, eyeY)
+		if holoR, ok := a.Chat.HoloRect(holoAnchor); ok && rl.CheckCollisionPointRec(pt, holoR) {
+			return true
 		}
 		return false
 	case layerHub:
@@ -428,6 +468,15 @@ func (a *OSMAvatar) syncHotkeysFromSettings() {
 			HoldMode: id == "push_to_talk" && cfg.Presets.VoiceHoldMode,
 		})
 	}
+	for _, c := range cfg.Custom {
+		if c.Combo == "" || c.Combo == storage.HotkeyDisabled || len(c.Steps) == 0 {
+			continue
+		}
+		binds = append(binds, winapi.HotkeyBinding{
+			Action: "custom:" + c.ID,
+			Combo:  c.Combo,
+		})
+	}
 	a.hotkeys.Apply(binds)
 }
 
@@ -476,7 +525,7 @@ func (a *OSMAvatar) processGlobalHotkeys() {
 	if a.hotkeys == nil || a.life.shuttingDown {
 		return
 	}
-	a.hotkeys.SetPaused(a.Settings.IsCapturingHotkey())
+	a.hotkeys.SetPaused(a.Settings.IsCapturingHotkey() || a.Actions.IsRecording())
 	presets := CurrentAppSettings().Hotkeys.Presets
 
 	for _, ev := range a.hotkeys.Poll() {
@@ -539,6 +588,9 @@ func (a *OSMAvatar) processGlobalHotkeys() {
 
 		case "toggle_sleep":
 			a.SetPower(!a.life.poweredOn)
+
+		default:
+			a.execCustomHotkeyAction(ev.Action)
 		}
 	}
 }
@@ -580,7 +632,11 @@ func (a *OSMAvatar) updateClickThrough(eyeX, eyeY float32, chatRect rl.Rectangle
 		padRect := rl.NewRectangle(chatRect.X-6, chatRect.Y-6, chatRect.Width+12, chatRect.Height+12)
 		if rl.CheckCollisionPointRec(pt, padRect) {
 			overUI = true
-		} else if holoR, ok := a.Chat.HoloRect(chatRect); ok {
+		}
+	}
+	if !overUI {
+		holoAnchor := a.currentHoloAnchor(eyeX, eyeY)
+		if holoR, ok := a.Chat.HoloRect(holoAnchor); ok {
 			padHolo := rl.NewRectangle(holoR.X-4, holoR.Y-4, holoR.Width+8, holoR.Height+8)
 			if rl.CheckCollisionPointRec(pt, padHolo) {
 				overUI = true
@@ -593,6 +649,10 @@ func (a *OSMAvatar) updateClickThrough(eyeX, eyeY float32, chatRect rl.Rectangle
 	}
 
 	if !overUI && a.Settings.ContainsPoint(mx, my) {
+		overUI = true
+	}
+
+	if !overUI && a.isOverActionRecordBar(mx, my) {
 		overUI = true
 	}
 
@@ -617,6 +677,13 @@ func (a *OSMAvatar) currentChatRect(eyeX float32) rl.Rectangle {
 	}
 	beamBottomY := a.CenterYBase + 10 + a.beamHeight
 	return a.Chat.GetRect(eyeX, beamBottomY, a.beamW*2, a.ScreenW, false)
+}
+
+func (a *OSMAvatar) currentHoloAnchor(eyeX, eyeY float32) rl.Rectangle {
+	if a.beamState != 0 {
+		return a.currentChatRect(eyeX)
+	}
+	return rl.NewRectangle(eyeX-124, a.CenterYBase-78, 248, 36)
 }
 
 func (a *OSMAvatar) update(dt float32) {
@@ -674,9 +741,13 @@ func (a *OSMAvatar) update(dt float32) {
 
 	mouse := uiMousePos()
 
-	// 1. Анимация ЛКМ-чата и физика доски крутятся плавно вне зависимости от Z-порядка
+	// 1. Анимация ЛКМ-чата, автономной голограммы и физика доски крутятся плавно
 	a.stepChatBeam(step)
 	chatRect = a.currentChatRect(eyeX)
+	if a.beamState == 0 {
+		holoAllowed := !(a.Hub.IsVisible() && a.Hub.ActiveMod == "")
+		a.Chat.stepHologram(dt, a.currentHoloAnchor(eyeX, eyeY), holoAllowed)
+	}
 
 	// 2. Если уже тянем Аватар или Хаб — продолжаем перетаскивание без переключения слоёв
 	if a.dragMode != dragNone {
@@ -690,6 +761,10 @@ func (a *OSMAvatar) update(dt float32) {
 			a.Settings.Update(dt, true)
 		}
 		a.stepWindowDrag()
+		return
+	}
+
+	if a.handleActionRecordBarInput(mouse) {
 		return
 	}
 
@@ -778,6 +853,16 @@ func (a *OSMAvatar) update(dt float32) {
 						consumed = true
 					} else if a.Chat.Update(chatRect, true) {
 						a.resetOSMIdle()
+						consumed = true
+					}
+				} else if !consumed && rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
+					holoAnchor := a.currentHoloAnchor(eyeX, eyeY)
+					if panel, ok := a.Chat.HoloRect(holoAnchor); ok && rl.CheckCollisionPointRec(mouse, panel) {
+						if rl.CheckCollisionPointRec(mouse, a.Chat.holoCloseRect(panel)) {
+							a.Chat.holoDismissed = true
+						} else {
+							a.ToggleQuickChat(true)
+						}
 						consumed = true
 					}
 				}
@@ -949,10 +1034,12 @@ func (a *OSMAvatar) drawAvatarLayer(centerX, centerY, eyeX, eyeY float32) {
 	a.drawAvatarEye(eyeX, eyeY)
 	a.drawAvatarIndicators(centerX, centerY)
 
+	a.Chat.HoloOrigin = rl.NewVector2(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY)
+	a.Chat.hasHoloOrigin = true
 	if !a.Hub.IsVisible() && !a.Settings.IsVisible() && a.beamState != 0 {
-		a.Chat.HoloOrigin = rl.NewVector2(eyeX+a.life.pupilOffX, eyeY+a.life.pupilOffY)
-		a.Chat.hasHoloOrigin = true
 		a.Chat.Draw(chatRect)
+	} else if a.beamState == 0 && !(a.Hub.IsVisible() && a.Hub.ActiveMod == "") {
+		a.Chat.DrawStandaloneHologram(a.currentHoloAnchor(eyeX, eyeY))
 	}
 }
 
@@ -1001,6 +1088,7 @@ func (a *OSMAvatar) draw() {
 		}
 	}
 	a.drawRecordCountdownOverlay()
+	a.drawActionRecordBar()
 	rl.EndBlendMode()
 
 	rl.EndDrawing()

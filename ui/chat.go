@@ -84,7 +84,9 @@ type InvasiveChat struct {
 	holoLastMsgIdx int
 	holoBeam       HoloBeam
 	HoloOrigin     rl.Vector2
+	HoloScreenW    float32
 	hasHoloOrigin  bool
+	IsSpeaking     func() bool
 
 	cachedLines    []chatHistLine
 	cachedCount    int
@@ -108,7 +110,7 @@ type InvasiveChat struct {
 	GetBoardTexts   func() []string
 	IsPinned        func(text string) bool
 	OnTogglePin     func(source, text string) bool
-	OnOpenBubble func(text string)
+	OnOpenBubble    func(text string)
 }
 
 func NewInvasiveChat(font rl.Font) *InvasiveChat {
@@ -187,12 +189,20 @@ func (c *InvasiveChat) AddMessage(sender, text string) {
 	c.clearHistSelection()
 
 	if sender == "ОСМ" || sender == "Система" {
-		c.holoFullRunes = []rune(strings.TrimSpace(text))
-		c.holoVisible = 0
-		c.holoHoldUntil = rl.GetTime() + 9.0
-		c.holoDismissed = false
+		c.ShowHologram(text)
 		c.holoLastMsgIdx = len(c.History) - 1
 	}
+}
+
+func (c *InvasiveChat) ShowHologram(text string) {
+	clean := strings.TrimSpace(text)
+	if clean == "" {
+		return
+	}
+	c.holoFullRunes = []rune(clean)
+	c.holoVisible = 0
+	c.holoHoldUntil = rl.GetTime() + 9.0
+	c.holoDismissed = false
 }
 
 func (c *InvasiveChat) ClearHistory() {
@@ -354,7 +364,6 @@ func (c *InvasiveChat) GetRect(anchorX, anchorY, width, screenW float32, above b
 	return rl.NewRectangle(x, y, width, h)
 }
 
-
 func (c *InvasiveChat) histBoxRect(rect rl.Rectangle) rl.Rectangle {
 	ease := easeOutCubic(c.expandAnim)
 	return rl.NewRectangle(rect.X, rect.Y, rect.Width, float32(162)*ease)
@@ -470,8 +479,8 @@ func (c *InvasiveChat) histSelectionBarRects(rect rl.Rectangle, histH float32, l
 
 func (c *InvasiveChat) holoPanelRect(chatRect rl.Rectangle) (rl.Rectangle, []string) {
 	w := chatRect.Width
-	if w < 220 {
-		w = 220
+	if w < 248 {
+		w = 248
 	}
 	maxTextW := w - 26
 
@@ -500,9 +509,12 @@ func (c *InvasiveChat) holoPanelRect(chatRect rl.Rectangle) (rl.Rectangle, []str
 		panelH = 42
 	}
 	px := chatRect.X + (chatRect.Width-w)*0.5
+	if c.HoloScreenW > w+24 {
+		px = clampValFloat(px, 12, c.HoloScreenW-w-12)
+	}
 	py := chatRect.Y - panelH - 12
-	if py < 10 {
-		py = 10
+	if py < 12 {
+		py = chatRect.Y + chatRect.Height + 14
 	}
 	return rl.NewRectangle(px, py, w, panelH), lines
 }
@@ -514,6 +526,12 @@ func (c *InvasiveChat) HoloRect(chatRect rl.Rectangle) (rl.Rectangle, bool) {
 	}
 	panel, _ := c.holoPanelRect(chatRect)
 	return panel, true
+}
+
+func (c *InvasiveChat) DrawStandaloneHologram(anchorRect rl.Rectangle) {
+	if !c.Expanded && c.expandAnim < 0.25 && c.holoAlpha > 0.02 {
+		c.drawHologram(anchorRect)
+	}
 }
 
 func (c *InvasiveChat) holoCloseRect(panel rl.Rectangle) rl.Rectangle {
@@ -585,13 +603,21 @@ func (c *InvasiveChat) stepHologram(dt float32, chatRect rl.Rectangle, visible b
 		}
 	}
 
-	active := c.IsThinking()
-	if !active && len(c.holoFullRunes) > 0 {
+	speaking := c.IsSpeaking != nil && c.IsSpeaking()
+	if speaking {
+		c.holoDismissed = false
+		c.holoHoldUntil = now + 3.5
+	}
+
+	active := c.IsThinking() || speaking
+	if len(c.holoFullRunes) > 0 {
 		if int(c.holoVisible) < len(c.holoFullRunes) {
 			c.holoVisible += dt * 58.0
 			if int(c.holoVisible) >= len(c.holoFullRunes) {
 				c.holoVisible = float32(len(c.holoFullRunes))
-				c.holoHoldUntil = now + 9.0
+				if c.holoHoldUntil < now+6.0 {
+					c.holoHoldUntil = now + 6.0
+				}
 			}
 			active = true
 		} else if now < c.holoHoldUntil {
@@ -617,8 +643,6 @@ func (c *InvasiveChat) stepHologram(dt float32, chatRect rl.Rectangle, visible b
 		c.holoBeam.Reset()
 	}
 }
-
-
 
 func (c *InvasiveChat) getWrappedLines(maxW float32) []chatHistLine {
 	if len(c.History) == c.cachedCount && maxW == c.cachedWidth && c.cachedLines != nil {
@@ -969,7 +993,8 @@ func (c *InvasiveChat) Draw(rect rl.Rectangle) {
 				startY := c.histStartY(hb, histH, len(lines))
 				txtC := ColText
 				txtC.A = uint8(255 * histAlpha)
-				selCol := color.RGBA{56, 189, 248, uint8(105 * histAlpha)}
+				selCol := colBrightCyan
+				selCol.A = uint8(105 * histAlpha)
 				hasSel := c.hasHistSelection()
 				selA, selB := c.histSelRange()
 
@@ -1104,7 +1129,8 @@ func (c *InvasiveChat) Draw(rect rl.Rectangle) {
 
 				// Всплывающая плашка [←] [Спросить ОСМ] [Коп.]
 				if selBar, pinBtn, askBtn, copyBtn, ok := c.histSelectionBarRects(rect, histH, lines); ok {
-					bgBar := color.RGBA{6, 14, 32, uint8(248 * histAlpha)}
+					bgBar := colInputBG
+					bgBar.A = uint8(248 * histAlpha)
 					brdBar := colBrightCyan
 					brdBar.A = uint8(230 * histAlpha)
 					rl.DrawRectangleRounded(selBar, 0.35, 6, bgBar)
@@ -1142,7 +1168,8 @@ func (c *InvasiveChat) Draw(rect rl.Rectangle) {
 				if hintMsg != "" {
 					footerH := float32(19)
 					footerR := rl.NewRectangle(hb.X+2, hb.Y+hb.Height-footerH-1, hb.Width-4, footerH)
-					fBG := color.RGBA{10, 18, 34, uint8(244 * histAlpha)}
+					fBG := ColBG
+					fBG.A = uint8(244 * histAlpha)
 					rl.DrawRectangleRounded(footerR, 0.25, 6, fBG)
 
 					fLine := ColLine
@@ -1282,8 +1309,10 @@ func (c *InvasiveChat) drawHologram(chatRect rl.Rectangle) {
 	c.holoBeam.Draw(src, edgeA, edgeB, ColBorder, a*0.78, false)
 
 	pulse := float32(0.85 + 0.15*math.Sin(rl.GetTime()*4.5))
-	bg := color.RGBA{10, 22, 44, uint8(255 * a)}
-	brd := color.RGBA{56, 189, 248, uint8(230 * a * pulse)}
+	bg := ColBG
+	bg.A = uint8(float32(ColBG.A) * a)
+	brd := colBrightCyan
+	brd.A = uint8(230 * a * pulse)
 	rl.DrawRectangleRounded(panel, 0.14, 8, bg)
 	rl.DrawRectangleRoundedLinesEx(panel, 0.14, 8, 1.2, brd)
 

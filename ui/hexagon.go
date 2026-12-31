@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"math"
 	"os"
+	"osm/storage"
 	"path/filepath"
 	"strings"
 	"time"
@@ -87,6 +88,7 @@ type HexagonHub struct {
 	Pins    *PinsModule
 	Sensor  *SensorModule
 	Board   *DetectiveBoard
+	Actions *ActionBus
 
 	ScreenW float32
 	ScreenH float32
@@ -145,8 +147,10 @@ type HexagonHub struct {
 	chatHitZones        []chatHitZone
 	LastSentAttachments []ChatAttachment
 
+	planCheckAccum      float32
 	OnFinishedClose     func()
 	OnBringBoardToFront func()
+	OnPlanTriggered     func(plan storage.PlanItem)
 	Voice               VoiceRecorder
 	Player              VoicePlayer
 	TTS                 TTSPlayer
@@ -382,6 +386,7 @@ func NewHexagonHub(font rl.Font, sharedChat *InvasiveChat) *HexagonHub {
 
 	h.Chat.OnMicClick = h.ToggleVoice
 	h.Chat.IsMicRecording = func() bool { return h.Voice.Recording }
+	h.Chat.IsSpeaking = func() bool { return h.TTS.IsSpeaking() }
 	h.Chat.PinBoardVersion = func() int { return h.Pins.Version*100003 + h.Board.Version }
 	h.Chat.GetPinTexts = func() []string { return h.Pins.PinTexts() }
 	h.Chat.GetBoardTexts = func() []string { return h.Board.NoteTexts() }
@@ -1058,6 +1063,7 @@ func (h *HexagonHub) Close() {
 	h.TTS.Stop()
 	h.Monitor.Stop()
 	h.clearChatImages()
+	h.Memory.Calendar.CloseResources()
 	h.Sensor.CloseResources()
 	h.Board.CloseResources()
 }
@@ -1076,6 +1082,20 @@ func (h *HexagonHub) TickBackground(dt float32) {
 	h.Sensor.Tick(dt)
 	if h.Chat.IsThinking() {
 		h.MRI.PulseLobe(LobeThought, 0.45)
+	}
+
+	h.planCheckAccum += dt
+	if h.planCheckAccum >= 1.0 && h.Memory != nil && h.Memory.Plans != nil {
+		h.planCheckAccum = 0
+		due := h.Memory.Plans.PopDuePlans(time.Now())
+		for _, p := range due {
+			msg := fmt.Sprintf("Напоминание (%s): %s", p.TimeString(), p.Text)
+			h.Chat.AddMessage("ОСМ", msg)
+			h.MRI.PulseLobe(LobeMemory, 0.95)
+			if h.OnPlanTriggered != nil {
+				h.OnPlanTriggered(p)
+			}
+		}
 	}
 
 	if len(h.Chat.History) > h.lastMRICount {
@@ -1404,6 +1424,9 @@ func (h *HexagonHub) Update(dt float32, blocked bool) (consumedClick bool) {
 		if h.ActiveMod == "sens" && h.Sensor.HandleEscape() {
 			return true
 		}
+		if h.ActiveMod == "mem" && h.Memory.HandleEscape() {
+			return true
+		}
 		if h.hasHubSelection() {
 			h.clearHubSelection()
 			return true
@@ -1507,9 +1530,11 @@ func (h *HexagonHub) Update(dt float32, blocked bool) (consumedClick bool) {
 				if h.ActiveMod == mod.ID {
 					h.ActiveMod = ""
 					h.chatFocused = true
+					h.Actions.Record("nav.hub_mod", "", "Открыть: Хаб-чат", true)
 				} else {
 					h.ActiveMod = mod.ID
 					h.chatFocused = false
+					h.Actions.Record("nav.hub_mod", mod.ID, "Открыть: "+mod.Label, true)
 				}
 				return true
 			}
@@ -1782,6 +1807,7 @@ func (h *HexagonHub) Update(dt float32, blocked bool) (consumedClick bool) {
 			if rl.CheckCollisionPointRec(mouse, h.ttsToggleBtnRect()) {
 				h.clearHubSelection()
 				h.TTS.Toggle()
+				h.Actions.Record("tts.toggle", "", "Озвучка: вкл/выкл", false)
 				h.chatFocused = false
 				return true
 			}
@@ -1829,7 +1855,9 @@ func (h *HexagonHub) Update(dt float32, blocked bool) (consumedClick bool) {
 						if h.TTS.IsPlayingMessage(hz.msgIdx) {
 							h.TTS.Stop()
 						} else if hz.msgIdx >= 0 && hz.msgIdx < len(h.Chat.History) {
-							h.TTS.SpeakMessage(hz.msgIdx, h.Chat.History[hz.msgIdx].Text)
+							txt := h.Chat.History[hz.msgIdx].Text
+							h.Chat.ShowHologram(txt)
+							h.TTS.SpeakMessage(hz.msgIdx, txt)
 						}
 						return true
 					}

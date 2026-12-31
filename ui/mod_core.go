@@ -831,6 +831,7 @@ type CoreModule struct {
 	// Коллбэки в HexagonHub
 	OnPulseMRI    func(lobe int, intensity float32)
 	OnTestPersona func(prompt string)
+	Actions       *ActionBus
 
 	statusText  string
 	statusUntil float64
@@ -1457,6 +1458,7 @@ func (m *CoreModule) cycleRole(delta int) {
 	m.SeedInput.SetText(m.Config.EncodeSeed())
 	m.saveConfig()
 	m.pulseMRI(LobeThought, 0.55)
+	m.Actions.Record("core.set_role", strconv.Itoa(idx), "Роль: "+CoreRoles[idx].Name, false)
 	m.setStatus("Роль: "+CoreRoles[idx].Name, 2.0)
 }
 
@@ -1472,6 +1474,7 @@ func (m *CoreModule) cycleArchetype(delta int) {
 	m.SeedInput.SetText(m.Config.EncodeSeed())
 	m.saveConfig()
 	m.pulseMRI(LobeThought, 0.7)
+	m.Actions.Record("core.set_arch", strconv.Itoa(idx), "Архетип: "+CoreArchetypes[idx].Name, false)
 	if kept > 0 {
 		m.setStatus(fmt.Sprintf("Архетип: %s (сохр. пинов: %d)", CoreArchetypes[idx].Name, kept), 2.2)
 	} else {
@@ -1490,6 +1493,7 @@ func (m *CoreModule) selectModel(model string) {
 		m.setStatus("Локальная: "+model, 2.2)
 	}
 	m.pulseMRI(LobeSystem, 0.45)
+	m.Actions.Record("core.set_model", model, "Модель: "+model, false)
 	m.modelMenuOpen = false
 }
 
@@ -1564,6 +1568,10 @@ func (m *CoreModule) ApplySeedExternal(seed string) error {
 }
 
 func (m *CoreModule) randomizeSeed() {
+	if m.Actions.RecordDryRun("core.randomize", "", "Случайный сид Ядра") {
+		m.setStatus("Записано в хоткей (характер цел)", 2.2)
+		return
+	}
 	m.pushUndo()
 	prev := m.Config.Traits
 
@@ -1902,6 +1910,7 @@ func (m *CoreModule) updateOverviewTab(cx, cy float32) (consumed bool) {
 		case rl.CheckCollisionPointRec(mouse, m.traitsTabBtnRect(cx, cy)):
 			m.Unfocus()
 			m.ActiveTab = "traits"
+			m.Actions.Record("nav.core_tab", "traits", "Открыть: Ядро • Черты", true)
 			return true
 		case rl.CheckCollisionPointRec(mouse, m.seedApplyRect(cx, cy)):
 			m.applySeedInput()
@@ -1932,6 +1941,7 @@ func (m *CoreModule) updateOverviewTab(cx, cy float32) (consumed bool) {
 			return true
 		case rl.CheckCollisionPointRec(mouse, m.modeCloudRect(cx, cy)):
 			m.unfocusInputs()
+			m.Actions.Record("core.set_local", "0", "ИИ: Облако", false)
 			if m.Config.LocalMode {
 				m.Config.LocalMode = false
 				m.saveConfig()
@@ -1940,6 +1950,7 @@ func (m *CoreModule) updateOverviewTab(cx, cy float32) (consumed bool) {
 			return true
 		case rl.CheckCollisionPointRec(mouse, m.modeLocalRect(cx, cy)):
 			m.unfocusInputs()
+			m.Actions.Record("core.set_local", "1", "ИИ: Локально", false)
 			if !m.Config.LocalMode {
 				m.Config.LocalMode = true
 				m.saveConfig()
@@ -2116,6 +2127,7 @@ func (m *CoreModule) updateTraitsTab(cx, cy float32) (consumed bool) {
 	case rl.CheckCollisionPointRec(mouse, m.backBtnRect(cx, cy)):
 		m.Unfocus()
 		m.ActiveTab = ""
+		m.Actions.Record("nav.core_tab", "", "Открыть: Ядро • Обзор", true)
 		return true
 	case rl.CheckCollisionPointRec(mouse, m.archPrevRect(cx, cy)):
 		m.cycleArchetype(-1)

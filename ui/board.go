@@ -84,6 +84,9 @@ type BoardCard struct {
 
 	ScrollY float32 `json:"-"`
 
+	clusterHasColor bool       `json:"-"`
+	clusterColor    color.RGBA `json:"-"`
+
 	// Кеш нарезанных строк и хеша текста (чтобы большие тексты не лагали каждый кадр)
 	wrapCache []wrappedCardLine `json:"-"`
 	wrapText  string            `json:"-"`
@@ -99,6 +102,9 @@ func (c BoardCard) accentColor() color.RGBA {
 	if c.HasColor {
 		return color.RGBA{c.ColorR, c.ColorG, c.ColorB, 255}
 	}
+	if c.clusterHasColor {
+		return c.clusterColor
+	}
 	return boardAccents[c.Accent%len(boardAccents)]
 }
 
@@ -113,6 +119,7 @@ type BoardLink struct {
 	FromID string `json:"from_id"`
 	ToID   string `json:"to_id"`
 	Auto   bool   `json:"-"`
+	Tag    string `json:"-"`
 }
 
 type boardSaveData struct {
@@ -296,6 +303,8 @@ type DetectiveBoard struct {
 
 	cardVel          map[string]rl.Vector2
 	clusterTargets   map[string]rl.Vector2
+	tagClusterHues   map[string]float64
+	tagClusterColors map[string]color.RGBA
 	clusterSig       string
 	clusterWasActive bool
 	clusterWasLocked bool
@@ -358,6 +367,7 @@ type DetectiveBoard struct {
 	OnBoardChanged   func()
 	OnRequestCapture func()
 	OnCardDeleted    func(card BoardCard)
+	Actions          *ActionBus
 }
 
 func NewDetectiveBoard(font rl.Font) *DetectiveBoard {
@@ -1184,13 +1194,14 @@ func (b *DetectiveBoard) editBarRect(vp rl.Rectangle) rl.Rectangle {
 // --- Радиальный выбор цвета ---
 
 type colorPickerGeom struct {
-	center rl.Vector2
-	innerR float32
-	outerR float32
-	panel  rl.Rectangle
-	swatch rl.Rectangle
-	boxes  [3]rl.Rectangle
-	okBtn  rl.Rectangle
+	center  rl.Vector2
+	innerR  float32
+	outerR  float32
+	panel   rl.Rectangle
+	swatch  rl.Rectangle
+	boxes   [3]rl.Rectangle
+	autoBtn rl.Rectangle
+	okBtn   rl.Rectangle
 }
 
 func (b *DetectiveBoard) colorPickerGeometry(c BoardCard, vp rl.Rectangle, screenW, screenH float32) colorPickerGeom {
@@ -1208,7 +1219,7 @@ func (b *DetectiveBoard) colorPickerGeometry(c BoardCard, vp rl.Rectangle, scree
 	}
 	outerR := innerR + 26.0
 
-	panelW := float32(252)
+	panelW := float32(296)
 	panelH := float32(34)
 	px := cx - panelW*0.5
 	py := cy + outerR + 10.0
@@ -1228,16 +1239,18 @@ func (b *DetectiveBoard) colorPickerGeometry(c BoardCard, vp rl.Rectangle, scree
 		boxes[i] = rl.NewRectangle(x+13, py+5, 40, 24)
 		x += 58
 	}
-	okBtn := rl.NewRectangle(px+panelW-36, py+5, 29, 24)
+	autoBtn := rl.NewRectangle(px+210, py+5, 44, 24)
+	okBtn := rl.NewRectangle(px+258, py+5, 30, 24)
 
 	return colorPickerGeom{
-		center: rl.NewVector2(cx, cy),
-		innerR: innerR,
-		outerR: outerR,
-		panel:  panel,
-		swatch: swatch,
-		boxes:  boxes,
-		okBtn:  okBtn,
+		center:  rl.NewVector2(cx, cy),
+		innerR:  innerR,
+		outerR:  outerR,
+		panel:   panel,
+		swatch:  swatch,
+		boxes:   boxes,
+		autoBtn: autoBtn,
+		okBtn:   okBtn,
 	}
 }
 
@@ -1991,10 +2004,11 @@ func (b *DetectiveBoard) rebuildAutoLinks() {
 				continue
 			}
 			added[key] = true
-			autos = append(autos, BoardLink{FromID: idA, ToID: idB, Auto: true})
+			autos = append(autos, BoardLink{FromID: idA, ToID: idB, Auto: true, Tag: tag})
 		}
 	}
 	b.autoLinks = autos
+	b.rebuildTagClusterColors()
 }
 
 func (b *DetectiveBoard) toggleManualLink(idA, idB string) {
@@ -2423,6 +2437,14 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 		}
 
 		if rl.IsMouseButtonPressed(rl.MouseButtonLeft) {
+			if rl.CheckCollisionPointRec(mouse, g.autoBtn) {
+				card.HasColor = false
+				b.rgbFocus = -1
+				b.syncRGBInputsFromColor(card.accentColor())
+				b.save()
+				b.setStatus("Автоцвет кластера", 1.8)
+				return true
+			}
 			if rl.CheckCollisionPointRec(mouse, g.okBtn) {
 				b.closeColorPicker()
 				return true
@@ -2534,6 +2556,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 		submitted := b.editInput.UpdateKeyboard(true)
 		if curTxt := b.editInput.String(); curTxt != prev {
 			card.Text = curTxt
+			b.rebuildTagClusterColors()
 			if isNote {
 				b.ensureEditCursorVisible(card, vp)
 			}
@@ -2778,6 +2801,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 
 		case rl.CheckCollisionPointRec(mouse, btns.bgBtn):
 			b.TransparentBG = !b.TransparentBG
+			b.Actions.Record("board.toggle_bg", "", "Доска: фон вкл/выкл", false)
 			if b.TransparentBG {
 				b.setStatus("Безоконный режим: поверх стола", 2.2)
 			} else {
@@ -2787,6 +2811,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 
 		case rl.CheckCollisionPointRec(mouse, btns.lensBtn):
 			b.LensEnabled = !b.LensEnabled
+			b.Actions.Record("board.toggle_lens", "", "Доска: линза вкл/выкл", false)
 			if b.LensEnabled {
 				b.setStatus("Эффект линзы: ВКЛ", 1.8)
 			} else {
@@ -2796,6 +2821,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 
 		case rl.CheckCollisionPointRec(mouse, btns.autoBtn):
 			b.AutoLinksOn = !b.AutoLinksOn
+			b.Actions.Record("board.toggle_auto", "", "Доска: автосвязи вкл/выкл", false)
 			if b.AutoLinksOn {
 				b.setStatus("Автосвязи по #тегам: ВКЛ", 1.8)
 			} else {
@@ -2805,6 +2831,7 @@ func (b *DetectiveBoard) Update(dt, screenW, screenH float32, blockedByOverlay b
 
 		case rl.CheckCollisionPointRec(mouse, btns.clusterBtn):
 			b.ClusterActive = !b.ClusterActive
+			b.Actions.Record("board.toggle_cluster", "", "Доска: кластеризация вкл/выкл", false)
 			if b.ClusterActive {
 				b.setStatus("Автокластеризация: ВКЛ", 2.0)
 			} else {
@@ -3120,7 +3147,8 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 	mouse := uiMousePos()
 
 	if !b.TransparentBG {
-		bg := color.RGBA{10, 16, 30, 255}
+		bg := mixColor(colInputBG, ColBG, 0.35)
+		bg.A = ColBG.A
 		if b.Fullscreen {
 			rl.DrawRectangleRec(vp, bg)
 		} else {
@@ -3202,7 +3230,11 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 				})
 				continue
 			}
-			b.drawPCBTrace(pts, vp, l.Auto, false, false, hasHighlight, 0)
+			var autoCol color.RGBA
+			if l.Auto && l.Tag != "" {
+				autoCol = b.tagClusterColors[l.Tag]
+			}
+			b.drawPCBTrace(pts, vp, l.Auto, autoCol, false, false, hasHighlight, 0)
 		}
 	}
 
@@ -3220,7 +3252,11 @@ func (b *DetectiveBoard) Draw(screenW, screenH float32) {
 	// Проход 3 (гибрид): активная цепочка / дорожка полупрозрачно ПОВЕРХ с импульсом
 	for _, at := range activeTraces {
 		phaseOff := float64(hashStringFNV64(at.key)%1000) / 1000.0
-		b.drawPCBTrace(at.pts, vp, at.link.Auto, at.cut, true, false, phaseOff)
+		var autoCol color.RGBA
+		if at.link.Auto && at.link.Tag != "" {
+			autoCol = b.tagClusterColors[at.link.Tag]
+		}
+		b.drawPCBTrace(at.pts, vp, at.link.Auto, autoCol, at.cut, true, false, phaseOff)
 	}
 
 	// Нить, которую тянем прямо сейчас от гвоздика, всегда поверх всех
@@ -3268,7 +3304,8 @@ func (b *DetectiveBoard) drawBoardGrid(cvp rl.Rectangle) {
 	offX := float32(math.Mod(float64(vcx+b.CamX*b.Zoom), float64(step)))
 	offY := float32(math.Mod(float64(vcy+b.CamY*b.Zoom), float64(step)))
 
-	dotCol := color.RGBA{51, 65, 85, 95}
+	dotCol := ColLine
+	dotCol.A = 105
 	for x := cvp.X + offX - step; x < cvp.X+cvp.Width; x += step {
 		if x < cvp.X {
 			continue
@@ -3332,15 +3369,20 @@ func (b *DetectiveBoard) drawCard(c *BoardCard, vp, cvp rl.Rectangle, hasOuterCl
 	isSelected := c.ID == b.dragCardID || c.ID == b.resizeCardID || isEditing || isColorPicking || isScrolling
 	isHover := rl.CheckCollisionPointRec(mouse, rect)
 
-	shadow := color.RGBA{4, 8, 18, 255}
+	shadow := mixColor(colInputBG, color.RGBA{0, 0, 0, 255}, 0.65)
+	shadow.A = 235
 	if b.TransparentBG {
-		shadow = color.RGBA{2, 6, 23, uint8(115 * alpha)}
+		shadow.A = uint8(115 * alpha)
 	}
 	rl.DrawRectangleRounded(rl.NewRectangle(rect.X+3, rect.Y+4, rect.Width, rect.Height), 0.09, 6, shadow)
 
-	bg := color.RGBA{15, 23, 42, 255}
+	bg := ColBG
+	bg.A = 255
+	if c.clusterHasColor || c.HasColor {
+		bg = mixBoardBGWithAccent(bg, accent, 0.14)
+	}
 	if b.TransparentBG {
-		bg.A = uint8(255 * alpha)
+		bg.A = uint8(float32(ColBG.A) * alpha)
 	}
 	border := accent
 	if isEditing {
@@ -3667,7 +3709,9 @@ func (b *DetectiveBoard) drawColorPicker(c BoardCard, vp rl.Rectangle, screenW, 
 	g := b.colorPickerGeometry(c, vp, screenW, screenH)
 	curCol := c.accentColor()
 
-	drawArcSector(g.center.X, g.center.Y, g.innerR-4, g.outerR+4, 0, math.Pi*2, 48, color.RGBA{10, 16, 30, 255})
+	ringBG := mixColor(colInputBG, ColBG, 0.35)
+	ringBG.A = 255
+	drawArcSector(g.center.X, g.center.Y, g.innerR-4, g.outerR+4, 0, math.Pi*2, 48, ringBG)
 	drawCircleOutline(g.center.X, g.center.Y, g.innerR-4, 48, 1.0, ColLine)
 	drawCircleOutline(g.center.X, g.center.Y, g.outerR+4, 48, 1.2, ColBorder)
 
@@ -3721,6 +3765,7 @@ func (b *DetectiveBoard) drawColorPicker(c BoardCard, vp rl.Rectangle, screenW, 
 		b.rgbInputs[i].Draw(box, b.Font, 11, "0", b.rgbFocus == i, 1.0)
 	}
 
+	drawHubBtn(b.Font, g.autoBtn, "АВТО", 9.4, !c.HasColor, false, mouse, 1.0)
 	drawHubBtn(b.Font, g.okBtn, "ОК", 10, true, false, mouse, 1.0)
 }
 
@@ -3755,6 +3800,9 @@ func (b *DetectiveBoard) drawCardLine(line string, x, y, fontSize, alpha float32
 			col := ColText
 			if !isSp && strings.HasPrefix(tok, "#") && len(runes[i:j]) > 1 {
 				col = accent
+				if tc, ok := b.tagClusterColors[cleanTagToken(tok)]; ok {
+					col = tc
+				}
 			}
 			col.A = uint8(240 * alpha)
 			rl.DrawTextEx(b.Font, tok, rl.NewVector2(curX, y), fontSize, 0.4, col)
@@ -4003,16 +4051,37 @@ func (b *DetectiveBoard) drawStatusFooter(vp rl.Rectangle) {
 	if msg == "" {
 		return
 	}
-	tw := rl.MeasureTextEx(b.Font, msg, 10.5, 0.5).X
-	x := vp.X + (vp.Width-tw)*0.5
-	y := vp.Y + vp.Height - 20
-
-	if b.TransparentBG {
-		pill := rl.NewRectangle(x-10, y-4, tw+20, 20)
-		rl.DrawRectangleRounded(pill, 0.45, 6, ColBG)
-		rl.DrawRectangleRoundedLinesEx(pill, 0.45, 6, 1, ColLine)
+	const (
+		fontSize = float32(14.5)
+		spacing  = float32(0.5)
+		pillH    = float32(30.0)
+	)
+	if col == ColMuted {
+		col = ColText
 	}
-	rl.DrawTextEx(b.Font, msg, rl.NewVector2(x, y), 10.5, 0.5, col)
+
+	maxW := maxFloat(120, vp.Width-56)
+	fitMsg := truncateToWidth(b.Font, msg, fontSize, spacing, maxW)
+	tw := rl.MeasureTextEx(b.Font, fitMsg, fontSize, spacing).X
+
+	pillW := tw + 28
+	pillX := vp.X + (vp.Width-pillW)*0.5
+	pillY := vp.Y + vp.Height - pillH - 10
+	pill := rl.NewRectangle(pillX, pillY, pillW, pillH)
+
+	bg := ColBG
+	bg.A = 240
+	brd := ColBorder
+	if col == colCloseRed {
+		brd = colCloseRed
+	}
+	brd.A = 205
+	rl.DrawRectangleRounded(pill, 0.42, 8, bg)
+	rl.DrawRectangleRoundedLinesEx(pill, 0.42, 8, 1.2, brd)
+
+	tx := pill.X + (pill.Width-tw)*0.5
+	ty := pill.Y + (pill.Height-fontSize)*0.5
+	rl.DrawTextEx(b.Font, fitMsg, rl.NewVector2(tx, ty), fontSize, spacing, col)
 }
 
 // --- Геометрические примитивы ---
@@ -4216,7 +4285,7 @@ func (b *DetectiveBoard) findHoveredPCBLink(mouse rl.Vector2, vp rl.Rectangle) (
 	return "", ""
 }
 
-func (b *DetectiveBoard) drawPCBTrace(pts []rl.Vector2, vp rl.Rectangle, isAuto, isHotCut, isActive, isDimmed bool, phaseOffset float64) {
+func (b *DetectiveBoard) drawPCBTrace(pts []rl.Vector2, vp rl.Rectangle, isAuto bool, autoCol color.RGBA, isHotCut, isActive, isDimmed bool, phaseOffset float64) {
 	n := len(pts)
 	if n < 2 {
 		return
@@ -4226,6 +4295,7 @@ func (b *DetectiveBoard) drawPCBTrace(pts []rl.Vector2, vp rl.Rectangle, isAuto,
 	if isDimmed {
 		dimMul = 0.36
 	}
+	hasAutoCol := isAuto && autoCol.A > 0
 
 	for i := 0; i < n-1; i++ {
 		p1, p2 := pts[i], pts[i+1]
@@ -4243,21 +4313,31 @@ func (b *DetectiveBoard) drawPCBTrace(pts []rl.Vector2, vp rl.Rectangle, isAuto,
 			glow = color.RGBA{244, 63, 94, uint8(95 * alpha)}
 			core = color.RGBA{251, 113, 133, uint8(225 * alpha)}
 			glowW, coreW = 5.4*thickMul, 2.2*thickMul
+		case isActive && hasAutoCol:
+			glow = color.RGBA{autoCol.R, autoCol.G, autoCol.B, uint8(95 * alpha)}
+			core = mixBoardBGWithAccent(autoCol, rl.White, 0.3)
+			core.A = uint8(225 * alpha)
+			glowW, coreW = 4.8*thickMul, 2.0*thickMul
 		case isActive && isAuto:
 			glow = color.RGBA{148, 163, 184, uint8(82 * alpha)}
 			core = color.RGBA{226, 232, 240, uint8(205 * alpha)}
 			glowW, coreW = 4.6*thickMul, 1.9*thickMul
 		case isActive:
-			glow = color.RGBA{14, 165, 233, uint8(98 * alpha)}
-			core = color.RGBA{125, 211, 252, uint8(215 * alpha)}
+			glow = color.RGBA{ColBorder.R, ColBorder.G, ColBorder.B, uint8(98 * alpha)}
+			core = mixBoardBGWithAccent(colBrightCyan, rl.White, 0.3)
+			core.A = uint8(215 * alpha)
 			glowW, coreW = 5.2*thickMul, 2.1*thickMul
+		case hasAutoCol:
+			glow = color.RGBA{autoCol.R, autoCol.G, autoCol.B, uint8(42 * a)}
+			core = color.RGBA{autoCol.R, autoCol.G, autoCol.B, uint8(170 * a)}
+			glowW, coreW = 3.1*thickMul, 1.35*thickMul
 		case isAuto:
 			glow = color.RGBA{148, 163, 184, uint8(28 * a)}
 			core = color.RGBA{203, 213, 225, uint8(135 * a)}
 			glowW, coreW = 2.8*thickMul, 1.25*thickMul
 		default:
-			glow = color.RGBA{14, 165, 233, uint8(58 * a)}
-			core = color.RGBA{56, 189, 248, uint8(215 * a)}
+			glow = color.RGBA{ColBorder.R, ColBorder.G, ColBorder.B, uint8(58 * a)}
+			core = color.RGBA{colBrightCyan.R, colBrightCyan.G, colBrightCyan.B, uint8(215 * a)}
 			glowW, coreW = 3.8*thickMul, 1.65*thickMul
 		}
 
@@ -4294,11 +4374,15 @@ func (b *DetectiveBoard) drawPCBTrace(pts []rl.Vector2, vp rl.Rectangle, isAuto,
 			px := pts[i].X + (pts[i+1].X-pts[i].X)*t
 			py := pts[i].Y + (pts[i+1].Y-pts[i].Y)*t
 
-			pGlow := color.RGBA{56, 189, 248, 120}
-			pCore := color.RGBA{224, 242, 254, 245}
+			pGlow := color.RGBA{colBrightCyan.R, colBrightCyan.G, colBrightCyan.B, 120}
+			pCore := mixBoardBGWithAccent(colBrightCyan, rl.White, 0.72)
+			pCore.A = 245
 			if isHotCut {
 				pGlow = color.RGBA{244, 63, 94, 135}
 				pCore = color.RGBA{255, 228, 230, 245}
+			} else if hasAutoCol {
+				pGlow = color.RGBA{autoCol.R, autoCol.G, autoCol.B, 135}
+				pCore = color.RGBA{248, 250, 252, 245}
 			} else if isAuto {
 				pGlow = color.RGBA{203, 213, 225, 110}
 				pCore = color.RGBA{248, 250, 252, 240}
@@ -4329,8 +4413,12 @@ func (b *DetectiveBoard) drawCardPCBPads(c BoardCard, vp rl.Rectangle, highlight
 
 		if !used[i] {
 			r := clampValFloat(2.2*effScale, 1.5, 3.0)
-			rl.DrawCircleV(pt, r, color.RGBA{15, 23, 42, uint8(230 * alpha)})
-			rl.DrawRing(pt, r-0.9, r+0.2, 0, 360, 14, color.RGBA{71, 85, 105, uint8(150 * alpha)})
+			padBG := ColBG
+			padBG.A = uint8(230 * alpha)
+			padRing := ColLine
+			padRing.A = uint8(155 * alpha)
+			rl.DrawCircleV(pt, r, padBG)
+			rl.DrawRing(pt, r-0.9, r+0.2, 0, 360, 14, padRing)
 			continue
 		}
 
@@ -4342,7 +4430,9 @@ func (b *DetectiveBoard) drawCardPCBPads(c BoardCard, vp rl.Rectangle, highlight
 		}
 		padCol.A = uint8(240 * alpha)
 		rl.DrawCircleV(pt, r, padCol)
-		rl.DrawCircleV(pt, r*0.42, color.RGBA{10, 16, 30, uint8(245 * alpha)})
+		holeBG := colInputBG
+		holeBG.A = uint8(245 * alpha)
+		rl.DrawCircleV(pt, r*0.42, holeBG)
 	}
 }
 
@@ -4446,7 +4536,8 @@ func (b *DetectiveBoard) drawAudioCardBody(c *BoardCard, rect rl.Rectangle, head
 	}
 
 	hot := rl.CheckCollisionPointRec(mouse, playRect)
-	pBG := color.RGBA{12, 34, 58, uint8(235 * alpha)}
+	pBG := colInputBG
+	pBG.A = uint8(235 * alpha)
 	if hot {
 		pBG = colSatHover
 		pBG.A = uint8(255 * alpha)

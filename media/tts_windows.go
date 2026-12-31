@@ -41,15 +41,16 @@ static int sherpaLoadDLL(const char* dllPath) {
 	return 1;
 }
 
-static const SherpaOnnxOfflineTts* sherpaCreateTts(const char* model, const char* tokens, const char* dataDir) {
+static const SherpaOnnxOfflineTts* sherpaCreateTts(const char* model, const char* tokens, const char* dataDir, int numThreads) {
 	if (!p_CreateOfflineTts) return NULL;
+	if (numThreads < 1) numThreads = 2;
 	SherpaOnnxOfflineTtsConfig cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.model.vits.model = model;
 	cfg.model.vits.tokens = tokens;
 	cfg.model.vits.data_dir = dataDir;
 	cfg.model.vits.length_scale = 1.0f;
-	cfg.model.num_threads = 2;
+	cfg.model.num_threads = numThreads;
 	cfg.model.provider = "cpu";
 	return p_CreateOfflineTts(&cfg);
 }
@@ -60,9 +61,9 @@ static void sherpaDestroyTts(const SherpaOnnxOfflineTts* tts) {
 	}
 }
 
-static int sherpaSynthToWav(const SherpaOnnxOfflineTts* tts, const char* text, float speed, const char* outWav) {
+static int sherpaSynthToWav(const SherpaOnnxOfflineTts* tts, const char* text, int32_t sid, float speed, const char* outWav) {
 	if (!p_Generate || !p_DestroyAudio || !p_WriteWave || !tts) return 0;
-	const SherpaOnnxGeneratedAudio* audio = p_Generate(tts, text, 0, speed);
+	const SherpaOnnxGeneratedAudio* audio = p_Generate(tts, text, sid, speed);
 	if (!audio) return 0;
 	int ok = 0;
 	if (audio->samples && audio->n > 0) {
@@ -87,6 +88,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unsafe"
 
 	"osm/storage"
@@ -95,7 +97,7 @@ import (
 var (
 	reCodeBlock = regexp.MustCompile("(?s)```.*?```")
 	reURL       = regexp.MustCompile(`https?://\S+`)
-	reBadChars  = regexp.MustCompile(`[^\p{L}\p{N}\s.,!?-]`)
+	reBadChars  = regexp.MustCompile(`[^\p{L}\p{N}\s.,!?…:;—–-]`)
 	reMultiPunc = regexp.MustCompile(`[.,!?]{2,}`)
 	reSpaces    = regexp.MustCompile(`\s+`)
 
@@ -130,13 +132,14 @@ func ttsMCIQuery(cmd string, wantReply bool) (string, error) {
 	return "", nil
 }
 
-// --- Корешок настроек озвучки ---
+// --- Настройки озвучки ---
 
 type TTSConfig struct {
 	Enabled     bool    `json:"enabled"`          // Вкл/выкл озвучку
 	Model       string  `json:"model"`            // Имя папки модели в bin/sherpa/models/
 	LengthScale float32 `json:"length_scale"`     // Скорость: 1.0 норма, 0.85 быстрее, 1.15 медленнее
 	Volume      float32 `json:"volume,omitempty"` // Громкость: 0.05..1.0 (1.0 = 100%)
+	Effect      string  `json:"effect,omitempty"` // Тембр: clean, ai, deep, light, radio
 }
 
 func DefaultTTSConfig() TTSConfig {
@@ -145,6 +148,7 @@ func DefaultTTSConfig() TTSConfig {
 		Model:       "vits-piper-ru_RU-irina-medium",
 		LengthScale: 1.0,
 		Volume:      1.0,
+		Effect:      TTSEffectClean,
 	}
 }
 
@@ -158,6 +162,7 @@ func (c *TTSConfig) Normalize() {
 	if c.Volume <= 0.01 || c.Volume > 1.0 {
 		c.Volume = 1.0
 	}
+	c.Effect = normalizeTTSEffect(c.Effect)
 }
 
 func findSherpaDir() string {
@@ -193,7 +198,7 @@ func findOnnxInDir(modelDir string) string {
 	return ""
 }
 
-// ListTTSModels возвращает список папок моделей в bin/sherpa/models
+// ListTTSModels возвращает список установленных папок моделей в bin/sherpa/models.
 func ListTTSModels() []string {
 	dir := findSherpaDir()
 	if dir == "" {
@@ -218,13 +223,34 @@ func ListTTSModels() []string {
 	return out
 }
 
-// --- Движок озвучки sherpa-onnx ---
+func cleanupStaleTTSWavs(sherpaDir string) {
+	if sherpaDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(sherpaDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "tts_") && strings.HasSuffix(e.Name(), ".wav") {
+			_ = os.Remove(filepath.Join(sherpaDir, e.Name()))
+		}
+	}
+}
+
+// --- Движок озвучки sherpa-onnx с пофразовым конвейером ---
 
 type mciCmdReq struct {
 	cmd       string
 	wantReply bool
 	resp      chan error
 	reply     chan string
+}
+
+type ttsChunk struct {
+	wavPath string
+	levels  []float32
+	durSec  float64
 }
 
 type TTSPlayer struct {
@@ -235,6 +261,8 @@ type TTSPlayer struct {
 	Config        TTSConfig
 	cfgLoaded     bool
 	genID         int64
+	stopCh        chan struct{}
+	playing       bool
 	playingMsgIdx int
 	synthesizing  bool
 	tempWav       string
@@ -312,14 +340,19 @@ func (t *TTSPlayer) CurrentConfig() TTSConfig {
 
 func (t *TTSPlayer) ApplyConfig(cfg TTSConfig) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	prevModel := t.Config.Model
 	cfg.Normalize()
 	t.Config = cfg
 	t.cfgLoaded = true
 	path := t.configPath()
+	t.mu.Unlock()
+
 	_ = os.MkdirAll(filepath.Dir(path), 0755)
-	if raw, err := json.MarshalIndent(t.Config, "", "  "); err == nil {
+	if raw, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		_ = os.WriteFile(path, raw, 0644)
+	}
+	if cfg.Model != prevModel && cfg.Enabled {
+		t.WarmupAsync()
 	}
 }
 
@@ -333,16 +366,83 @@ func (t *TTSPlayer) Toggle() bool {
 	t.ApplyConfig(cfg)
 	if !cfg.Enabled {
 		t.Stop()
+	} else {
+		t.WarmupAsync()
 	}
 	return cfg.Enabled
 }
 
+// DeleteModel останавливает озвучку, выгружает модель из памяти и удаляет её папку с диска.
+func (t *TTSPlayer) DeleteModel(id string) (nextModel string, err error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", fmt.Errorf("пустой ID модели")
+	}
+
+	t.Stop()
+
+	t.synthMu.Lock()
+	if t.ttsHandle != nil && t.loadedModel == id {
+		C.sherpaDestroyTts(t.ttsHandle)
+		t.ttsHandle = nil
+		t.loadedModel = ""
+	}
+	err = DeleteTTSModel(id)
+	t.synthMu.Unlock()
+	if err != nil {
+		return t.CurrentConfig().Model, err
+	}
+
+	cfg := t.CurrentConfig()
+	if cfg.Model == id {
+		remaining := ListTTSModels()
+		if len(remaining) > 0 {
+			cfg.Model = remaining[0]
+		} else {
+			cfg.Model = ""
+		}
+		t.ApplyConfig(cfg)
+	}
+	return cfg.Model, nil
+}
+
+// WarmupAsync заранее загружает ONNX-модель в память в фоне, убирая задержку на первом ответе.
+func (t *TTSPlayer) WarmupAsync() {
+	cfg := t.CurrentConfig()
+	go func() {
+		sherpaDir := findSherpaDir()
+		if sherpaDir == "" {
+			return
+		}
+		cleanupStaleTTSWavs(sherpaDir)
+		modelFolder := resolveModelFolder(sherpaDir, cfg.Model)
+		if modelFolder == "" {
+			return
+		}
+		t.synthMu.Lock()
+		defer t.synthMu.Unlock()
+		if _, err := t.ensureEngine(sherpaDir, modelFolder); err != nil {
+			fmt.Printf("[TTS] ошибка прогрева (%s): %v\n", modelFolder, err)
+		} else {
+			fmt.Printf("OSM TTS: модель прогрета -> %s\n", modelFolder)
+		}
+	}()
+}
+
+func (t *TTSPlayer) isGenActive(myID int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.genID == myID
+}
+
 func (t *TTSPlayer) Stop() {
 	t.mu.Lock()
-	t.envLevels = nil
-	t.playStartedAt = time.Time{}
-	t.playDurSec = 0
+	if t.stopCh != nil {
+		close(t.stopCh)
+		t.stopCh = nil
+	}
 	t.genID++
+	t.playing = false
 	t.playingMsgIdx = -1
 	t.synthesizing = false
 	oldWav := t.tempWav
@@ -361,25 +461,25 @@ func (t *TTSPlayer) Stop() {
 
 func (t *TTSPlayer) IsPlayingMessage(msgIdx int) bool {
 	t.mu.Lock()
-	active := t.playingMsgIdx == msgIdx
-	synth := t.synthesizing
-	t.mu.Unlock()
-	if !active {
-		return false
+	defer t.mu.Unlock()
+	return t.playing && t.playingMsgIdx == msgIdx
+}
+
+func (t *TTSPlayer) IsSpeaking() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.playing
+}
+
+func resolveModelFolder(sherpaDir, requested string) string {
+	if requested != "" && findOnnxInDir(filepath.Join(sherpaDir, "models", requested)) != "" {
+		return requested
 	}
-	if synth {
-		return true
+	models := ListTTSModels()
+	if len(models) == 0 {
+		return ""
 	}
-	mode, err := t.execMCIWithReply("status osm_tts mode", true)
-	if err != nil || strings.TrimSpace(mode) != "playing" {
-		t.mu.Lock()
-		if t.playingMsgIdx == msgIdx && !t.synthesizing {
-			t.playingMsgIdx = -1
-		}
-		t.mu.Unlock()
-		return false
-	}
-	return true
+	return models[0]
 }
 
 func (t *TTSPlayer) ensureEngine(sherpaDir, modelFolder string) (*C.SherpaOnnxOfflineTts, error) {
@@ -407,6 +507,14 @@ func (t *TTSPlayer) ensureEngine(sherpaDir, modelFolder string) (*C.SherpaOnnxOf
 		t.loadedModel = ""
 	}
 
+	threads := runtime.NumCPU()
+	if threads > 4 {
+		threads = 4
+	}
+	if threads < 2 {
+		threads = 2
+	}
+
 	cModel := C.CString(filepath.Join(modelDir, onnxFile))
 	cTokens := C.CString(filepath.Join(modelDir, "tokens.txt"))
 	cDataDir := C.CString(filepath.Join(modelDir, "espeak-ng-data"))
@@ -414,7 +522,7 @@ func (t *TTSPlayer) ensureEngine(sherpaDir, modelFolder string) (*C.SherpaOnnxOf
 	defer C.free(unsafe.Pointer(cTokens))
 	defer C.free(unsafe.Pointer(cDataDir))
 
-	handle := C.sherpaCreateTts(cModel, cTokens, cDataDir)
+	handle := C.sherpaCreateTts(cModel, cTokens, cDataDir, C.int(threads))
 	if handle == nil {
 		return nil, fmt.Errorf("SherpaOnnxCreateOfflineTts вернул NULL для %s", modelFolder)
 	}
@@ -439,140 +547,219 @@ func (t *TTSPlayer) speakInternal(msgIdx int, text string, force bool) {
 		t.mu.Unlock()
 		return
 	}
+	if t.stopCh != nil {
+		close(t.stopCh)
+	}
+	myStopCh := make(chan struct{})
+	t.stopCh = myStopCh
 	t.genID++
 	myID := t.genID
+	t.playing = true
 	t.playingMsgIdx = msgIdx
 	t.synthesizing = true
+	t.envLevels = nil
+	t.playStartedAt = time.Time{}
+	t.playDurSec = 0
 	oldWav := t.tempWav
 	t.tempWav = ""
 	t.mu.Unlock()
 
 	_ = t.execMCI("stop osm_tts")
+	_ = t.execMCI("close osm_tts")
 	if oldWav != "" {
 		_ = os.Remove(oldWav)
 	}
 
 	clean := cleanTextForTTS(text)
-	if clean == "" {
-		t.mu.Lock()
-		if t.genID == myID {
-			t.playingMsgIdx = -1
-			t.synthesizing = false
-		}
-		t.mu.Unlock()
+	chunks := splitTextForStreamingTTS(clean)
+	if len(chunks) == 0 {
+		t.finishGen(myID)
 		return
 	}
 
+	chunkCh := make(chan ttsChunk, 2)
+
+	// 1. Поставщик: синтезирует фразы по очереди, пока предыдущая уже звучит
 	go func() {
+		defer close(chunkCh)
+
 		t.synthMu.Lock()
 		defer t.synthMu.Unlock()
 
-		failReset := func() {
-			t.mu.Lock()
-			if t.genID == myID {
-				t.playingMsgIdx = -1
-				t.synthesizing = false
-			}
-			t.mu.Unlock()
-		}
-
-		t.mu.Lock()
-		if t.genID != myID {
-			t.mu.Unlock()
+		if !t.isGenActive(myID) {
 			return
 		}
-		t.mu.Unlock()
 
 		sherpaDir := findSherpaDir()
 		if sherpaDir == "" {
 			fmt.Println("[TTS] не найдена папка bin/sherpa с sherpa-onnx-c-api.dll")
-			failReset()
 			return
 		}
-
-		modelFolder := cfg.Model
-		if findOnnxInDir(filepath.Join(sherpaDir, "models", modelFolder)) == "" {
-			models := ListTTSModels()
-			if len(models) == 0 {
-				fmt.Println("[TTS] не найдены модели в bin/sherpa/models")
-				failReset()
-				return
-			}
-			modelFolder = models[0]
+		modelFolder := resolveModelFolder(sherpaDir, cfg.Model)
+		if modelFolder == "" {
+			fmt.Println("[TTS] не найдены модели в bin/sherpa/models")
+			return
 		}
-
 		handle, err := t.ensureEngine(sherpaDir, modelFolder)
 		if err != nil {
 			fmt.Printf("[TTS] ошибка инициализации: %v\n", err)
-			failReset()
 			return
 		}
 
-		speed := float32(1.0)
+		baseSpeed := float32(1.0)
 		if cfg.LengthScale > 0 {
-			speed = 1.0 / cfg.LengthScale
+			baseSpeed = 1.0 / cfg.LengthScale
+		}
+		// Компенсируем сдвиг высоты, чтобы итоговый темп речи не ускорялся и не замедлялся
+		pitch := effectPitchFactor(cfg.Effect)
+		synthSpeed := baseSpeed / pitch
+		if synthSpeed < 0.45 {
+			synthSpeed = 0.45
+		} else if synthSpeed > 2.2 {
+			synthSpeed = 2.2
 		}
 
-		tmpWav := filepath.Join(sherpaDir, fmt.Sprintf("tts_%d.wav", time.Now().UnixNano()))
-		cText := C.CString(clean)
-		cWav := C.CString(tmpWav)
-		ok := C.sherpaSynthToWav(handle, cText, C.float(speed), cWav)
-		C.free(unsafe.Pointer(cText))
-		C.free(unsafe.Pointer(cWav))
+		for i, part := range chunks {
+			if !t.isGenActive(myID) {
+				return
+			}
+			tmpWav := filepath.Join(sherpaDir, fmt.Sprintf("tts_%d_%d.wav", myID, i))
+			cText := C.CString(part)
+			cWav := C.CString(tmpWav)
+			ok := C.sherpaSynthToWav(handle, cText, 0, C.float(synthSpeed), cWav)
+			C.free(unsafe.Pointer(cText))
+			C.free(unsafe.Pointer(cWav))
 
-		if ok == 0 {
-			fmt.Println("[TTS] ошибка синтеза речи")
-			_ = os.Remove(tmpWav)
-			failReset()
-			return
-		}
+			if ok == 0 {
+				_ = os.Remove(tmpWav)
+				continue
+			}
+			if !t.isGenActive(myID) {
+				_ = os.Remove(tmpWav)
+				return
+			}
 
-		if cfg.Volume > 0 && cfg.Volume < 0.995 {
-			scaleWavFileVolume(tmpWav, cfg.Volume)
-		}
+			processWavFile(tmpWav, cfg.Volume, cfg.Effect)
+			levels, durSec := computeWavEnvelope(tmpWav, 25)
 
-		t.mu.Lock()
-		if t.genID != myID {
-			t.mu.Unlock()
-			_ = os.Remove(tmpWav)
-			return
-		}
-		t.tempWav = tmpWav
-		t.mu.Unlock()
-
-		_ = t.execMCI("close osm_tts")
-		if err := t.execMCI(fmt.Sprintf(`open "%s" type waveaudio alias osm_tts`, tmpWav)); err != nil {
-			fmt.Printf("[TTS] ошибка MCI open: %v\n", err)
-			failReset()
-			return
-		}
-		levels, durSec := computeWavEnvelope(tmpWav, 25)
-		errPlay := t.execMCI("play osm_tts")
-
-		t.mu.Lock()
-		if t.genID == myID {
-			t.synthesizing = false
-			if errPlay != nil {
-				fmt.Printf("[TTS] ошибка MCI play: %v\n", errPlay)
-				t.playingMsgIdx = -1
-			} else {
-				t.envLevels = levels
-				t.playDurSec = durSec
-				t.playStartedAt = time.Now()
+			select {
+			case chunkCh <- ttsChunk{wavPath: tmpWav, levels: levels, durSec: durSec}:
+			case <-myStopCh:
+				_ = os.Remove(tmpWav)
+				return
 			}
 		}
-		t.mu.Unlock()
-
-		t.mu.Lock()
-		if t.genID == myID {
-			t.synthesizing = false
-			if errPlay != nil {
-				fmt.Printf("[TTS] ошибка MCI play: %v\n", errPlay)
-				t.playingMsgIdx = -1
-			}
-		}
-		t.mu.Unlock()
 	}()
+
+	// 2. Плеер: сразу запускает первую готовую фразу и бесшовно подхватывает следующие
+	go func() {
+		defer t.finishGen(myID)
+
+		for ch := range chunkCh {
+			if !t.isGenActive(myID) {
+				_ = os.Remove(ch.wavPath)
+				continue
+			}
+
+			t.mu.Lock()
+			if t.genID != myID {
+				t.mu.Unlock()
+				_ = os.Remove(ch.wavPath)
+				return
+			}
+			t.tempWav = ch.wavPath
+			t.mu.Unlock()
+
+			_ = t.execMCI("close osm_tts")
+			if err := t.execMCI(fmt.Sprintf(`open "%s" type waveaudio alias osm_tts`, ch.wavPath)); err != nil {
+				fmt.Printf("[TTS] ошибка MCI open: %v\n", err)
+				_ = os.Remove(ch.wavPath)
+				continue
+			}
+			if !t.isGenActive(myID) {
+				_ = t.execMCI("close osm_tts")
+				_ = os.Remove(ch.wavPath)
+				return
+			}
+
+			if err := t.execMCI("play osm_tts"); err != nil {
+				fmt.Printf("[TTS] ошибка MCI play: %v\n", err)
+				_ = t.execMCI("close osm_tts")
+				_ = os.Remove(ch.wavPath)
+				continue
+			}
+
+			t.mu.Lock()
+			if t.genID != myID {
+				t.mu.Unlock()
+				_ = t.execMCI("stop osm_tts")
+				_ = t.execMCI("close osm_tts")
+				_ = os.Remove(ch.wavPath)
+				return
+			}
+			t.synthesizing = false
+			t.envLevels = ch.levels
+			t.playDurSec = ch.durSec
+			t.playStartedAt = time.Now()
+			t.mu.Unlock()
+
+			// Ждём завершения фразы или досрочной отмены через Stop()
+			waitDeadline := time.Now().Add(time.Duration((ch.durSec + 2.0) * float64(time.Second)))
+			ticker := time.NewTicker(30 * time.Millisecond)
+			aborted := false
+		waitLoop:
+			for {
+				select {
+				case <-myStopCh:
+					aborted = true
+					break waitLoop
+				case <-ticker.C:
+					if time.Now().After(waitDeadline) {
+						break waitLoop
+					}
+					mode, err := t.execMCIWithReply("status osm_tts mode", true)
+					if err != nil || strings.TrimSpace(mode) != "playing" {
+						break waitLoop
+					}
+				}
+			}
+			ticker.Stop()
+
+			if !aborted && t.isGenActive(myID) {
+				_ = t.execMCI("close osm_tts")
+			}
+			_ = os.Remove(ch.wavPath)
+
+			t.mu.Lock()
+			if t.genID == myID {
+				if t.tempWav == ch.wavPath {
+					t.tempWav = ""
+				}
+				t.envLevels = nil
+				t.playStartedAt = time.Time{}
+				t.playDurSec = 0
+			}
+			t.mu.Unlock()
+
+			if aborted {
+				return
+			}
+		}
+	}()
+}
+
+func (t *TTSPlayer) finishGen(myID int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.genID != myID {
+		return
+	}
+	t.playing = false
+	t.playingMsgIdx = -1
+	t.synthesizing = false
+	t.envLevels = nil
+	t.playStartedAt = time.Time{}
+	t.playDurSec = 0
 }
 
 func cleanTextForTTS(s string) string {
@@ -580,11 +767,11 @@ func cleanTextForTTS(s string) string {
 	s = reURL.ReplaceAllString(s, ", ссылка, ")
 
 	replacer := strings.NewReplacer(
+		"\r\n", ". ",
 		"\n", ". ",
 		"—", ", ",
 		"–", ", ",
 		" - ", ", ",
-		":", ", ",
 		";", ", ",
 		"(", ", ",
 		")", ", ",
@@ -598,10 +785,128 @@ func cleanTextForTTS(s string) string {
 	s = strings.TrimSpace(s)
 
 	runes := []rune(s)
-	if len(runes) > 900 {
-		s = string(runes[:900])
+	if len(runes) > 1400 {
+		s = string(runes[:1400])
 	}
 	return s
+}
+
+// splitTextForStreamingTTS делит текст на фразы: первая делается короче для мгновенного старта,
+// остальные объединяются в ровные фрагменты по предложениям.
+func splitTextForStreamingTTS(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	runes := []rune(s)
+	n := len(runes)
+
+	// 1. Разбиваем на предложения (не режем десятичные дроби вроде 1.25)
+	var sentences []string
+	start := 0
+	for i := 0; i < n; i++ {
+		r := runes[i]
+		isEnd := r == '!' || r == '?' || r == '…'
+		if r == '.' {
+			if i+1 == n || unicode.IsSpace(runes[i+1]) {
+				isEnd = true
+			}
+		}
+		if isEnd {
+			for i+1 < n && (runes[i+1] == '.' || runes[i+1] == '!' || runes[i+1] == '?') {
+				i++
+			}
+			part := strings.TrimSpace(string(runes[start : i+1]))
+			if part != "" {
+				sentences = append(sentences, part)
+			}
+			start = i + 1
+		}
+	}
+	if start < n {
+		if tail := strings.TrimSpace(string(runes[start:])); tail != "" {
+			sentences = append(sentences, tail)
+		}
+	}
+	if len(sentences) == 0 {
+		return nil
+	}
+
+	// 2. Если самое первое предложение длинное — отделяем первую клаузу (35..100 симв.) ради быстрого старта
+	firstRunes := []rune(sentences[0])
+	if len(firstRunes) > 95 {
+		cut := findClauseSplit(firstRunes, 35, 100)
+		if cut > 0 && cut < len(firstRunes)-15 {
+			head := strings.TrimSpace(string(firstRunes[:cut]))
+			rest := strings.TrimSpace(string(firstRunes[cut:]))
+			if head != "" && rest != "" {
+				sentences = append([]string{head, rest}, sentences[1:]...)
+			}
+		}
+	}
+
+	// 3. Собираем финальные чанки (первый не склеиваем, остальные до ~190 символов)
+	var chunks []string
+	for idx, sent := range sentences {
+		subParts := splitLongSentence(sent, 210)
+		for _, p := range subParts {
+			if idx == 0 && len(chunks) == 0 {
+				chunks = append(chunks, p)
+				continue
+			}
+			if len(chunks) >= 2 {
+				last := chunks[len(chunks)-1]
+				if len([]rune(last))+len([]rune(p))+1 <= 190 {
+					chunks[len(chunks)-1] = last + " " + p
+					continue
+				}
+			}
+			chunks = append(chunks, p)
+		}
+	}
+	return chunks
+}
+
+func findClauseSplit(runes []rune, minPos, maxPos int) int {
+	if maxPos > len(runes) {
+		maxPos = len(runes)
+	}
+	for i := minPos; i < maxPos; i++ {
+		if runes[i] == ',' || runes[i] == ':' {
+			return i + 1
+		}
+	}
+	for i := maxPos - 1; i >= minPos; i-- {
+		if unicode.IsSpace(runes[i]) {
+			return i
+		}
+	}
+	return 0
+}
+
+func splitLongSentence(sent string, maxRunes int) []string {
+	rs := []rune(strings.TrimSpace(sent))
+	if len(rs) <= maxRunes {
+		if len(rs) == 0 {
+			return nil
+		}
+		return []string{string(rs)}
+	}
+	var out []string
+	for len(rs) > maxRunes {
+		cut := findClauseSplit(rs, maxRunes/2, maxRunes)
+		if cut <= 0 {
+			cut = maxRunes
+		}
+		if part := strings.TrimSpace(string(rs[:cut])); part != "" {
+			out = append(out, part)
+		}
+		rs = []rune(strings.TrimSpace(string(rs[cut:])))
+	}
+	if len(rs) > 0 {
+		out = append(out, string(rs))
+	}
+	return out
 }
 
 // SpeechPulse возвращает текущий уровень громкости озвучки (0..1) в ритм речи.
@@ -618,9 +923,6 @@ func (t *TTSPlayer) SpeechPulse() (level float32, speaking bool) {
 		return 0, true
 	}
 	if elapsed >= t.playDurSec+0.08 {
-		t.envLevels = nil
-		t.playStartedAt = time.Time{}
-		t.playDurSec = 0
 		return 0, false
 	}
 
@@ -724,49 +1026,4 @@ func computeWavEnvelope(path string, binsPerSec int) ([]float32, float64) {
 		levels[i] = float32(math.Sqrt(float64(n)))
 	}
 	return levels, durSec
-}
-
-func scaleWavFileVolume(path string, vol float32) {
-	if vol >= 0.995 {
-		return
-	}
-	if vol < 0.05 {
-		vol = 0.05
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) < 44 || string(raw[0:4]) != "RIFF" {
-		return
-	}
-	offset := 12
-	modified := false
-	for offset+8 <= len(raw) {
-		id := string(raw[offset : offset+4])
-		sz := int(binary.LittleEndian.Uint32(raw[offset+4 : offset+8]))
-		dataStart := offset + 8
-		dataEnd := dataStart + sz
-		if dataEnd > len(raw) {
-			dataEnd = len(raw)
-		}
-		if id == "data" {
-			for i := dataStart; i+1 < dataEnd; i += 2 {
-				s := int16(binary.LittleEndian.Uint16(raw[i : i+2]))
-				scaled := float32(s) * vol
-				if scaled > 32767 {
-					scaled = 32767
-				} else if scaled < -32768 {
-					scaled = -32768
-				}
-				binary.LittleEndian.PutUint16(raw[i:i+2], uint16(int16(scaled)))
-			}
-			modified = true
-			break
-		}
-		offset = dataStart + sz
-		if sz%2 == 1 {
-			offset++
-		}
-	}
-	if modified {
-		_ = os.WriteFile(path, raw, 0644)
-	}
 }
